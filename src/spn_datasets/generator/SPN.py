@@ -266,16 +266,30 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
 
 
 def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
-    """Solves for steady-state probabilities using bicgstab with a fallback to lsqr."""
+    """Solves for steady-state probabilities using direct solve for small square systems, with bicgstab/lsqr fallback."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
-            # Fast, iterative solver (requires square matrix)
+            probs = None
+            info = -1
+
             if A_sq.shape[0] == A_sq.shape[1]:
-                probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
-            else:
-                info = -1
+                if A_sq.shape[0] <= 128:
+                    try:
+                        A_dense = A_sq.toarray()
+                        cand = np.linalg.solve(A_dense, b_sq)
+                        if np.all(np.isfinite(cand)):
+                            res = np.linalg.norm(A_dense @ cand - b_sq)
+                            if res <= 1e-4 * (np.linalg.norm(b_sq) + 1.0):
+                                probs = cand
+                                info = 0
+                    except np.linalg.LinAlgError:
+                        pass
+
+                if info != 0:
+                    # Fast, iterative solver (requires square matrix)
+                    probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
 
             if info != 0:
                 # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python

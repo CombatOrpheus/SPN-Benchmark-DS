@@ -4,6 +4,7 @@ marks_lower_limit = 4
 marks_upper_limit = 50
 number_of_parallel_jobs = 20
 number_of_samples_to_generate = 30000
+generation_method = "p_invariant" # options: "p_invariant", "random"
 enable_pruning = true
 enable_token_addition = true
 maximum_number_of_places = 15

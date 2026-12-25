@@ -29,6 +29,10 @@ class DatasetGenerator:
         Returns:
             A dictionary containing the SPN data, or None if generation fails.
         """
+        generation_method = self.config.get("generation_method", "random")
+        if generation_method not in ("random", "p_invariant"):
+            raise ValueError(f"Unknown generation_method '{generation_method}'. Expected 'random' or 'p_invariant'.")
+
         max_attempts = 100
         for _ in range(max_attempts):
             place_num = np.random.randint(
@@ -40,13 +44,21 @@ class DatasetGenerator:
                 self.config["maximum_number_of_transitions"] + 1,
             )
 
-            petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
+            if generation_method == "p_invariant":
+                petri_matrix = PeGen.generate_p_invariant_petri_net(
+                    place_num,
+                    trans_num,
+                    self.config.get("place_upper_bound", 10),
+                    self.config.get("marks_upper_limit", 0),
+                )
+            else:
+                petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
 
-            if self.config.get("enable_pruning"):
-                petri_matrix = PeGen.prune_petri_net(petri_matrix)
+                if self.config.get("enable_pruning"):
+                    petri_matrix = PeGen.prune_petri_net(petri_matrix)
 
-            if self.config.get("enable_token_addition"):
-                petri_matrix = PeGen.add_tokens_randomly(petri_matrix)
+                if self.config.get("enable_token_addition"):
+                    petri_matrix = PeGen.add_tokens_randomly(petri_matrix)
 
             results, success = SPN.filter_spn(
                 petri_matrix,
