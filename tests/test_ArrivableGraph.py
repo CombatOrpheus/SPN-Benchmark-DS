@@ -24,7 +24,9 @@ def test_get_enabled_transitions(simple_petri_net):
 
     scratch_enabled = np.empty(1, dtype=np.int64)
     scratch_new_marks = np.empty((1, 2), dtype=np.int64)
-    enabled_count = get_enabled_transitions(pre_matrix, change_matrix, current_marking, scratch_enabled, scratch_new_marks)
+    enabled_count = get_enabled_transitions(
+        pre_matrix, change_matrix, current_marking, scratch_enabled, scratch_new_marks
+    )
     new_markings = scratch_new_marks[:enabled_count]
     enabled_transitions = scratch_enabled[:enabled_count]
 
@@ -104,3 +106,220 @@ def test_generate_reachability_graph_revisited_marking():
     assert len(e) == 2
     assert len(t) == 2
     assert e.tolist()[1] == [1, 0]  # Should be a back edge
+
+
+def _dense_reference_reachability_graph(
+    incidence_matrix_with_initial, place_upper_limit=10, max_markings_to_explore=500
+):
+    """Reference dense BFS matching the baseline ArrivableGraph semantics."""
+    incidence_matrix = np.asarray(incidence_matrix_with_initial)
+    num_transitions = incidence_matrix.shape[1] // 2
+    pre_matrix = incidence_matrix[:, :num_transitions]
+    post_matrix = incidence_matrix[:, num_transitions:-1]
+    initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int64)
+    change_matrix = post_matrix - pre_matrix
+    num_places = initial_marking.shape[0]
+
+    visited = [initial_marking.copy()]
+    marking_to_idx = {tuple(initial_marking.tolist()): 0}
+    queue = [0]
+    head = 0
+    edges = []
+    edge_transitions = []
+    is_bounded = True
+
+    scratch_enabled = np.empty(num_transitions, dtype=np.int64)
+    scratch_new_marks = np.empty((num_transitions, num_places), dtype=np.int64)
+
+    while head < len(queue):
+        curr_idx = queue[head]
+        head += 1
+        curr_marking = visited[curr_idx]
+
+        if len(visited) - 1 >= max_markings_to_explore - 1:
+            is_bounded = False
+            break
+
+        enabled_count = get_enabled_transitions(
+            pre_matrix, change_matrix, curr_marking, scratch_enabled, scratch_new_marks
+        )
+        enabled_next = scratch_new_marks[:enabled_count]
+        enabled_t = scratch_enabled[:enabled_count]
+
+        if enabled_next.size > 0 and np.any(enabled_next > place_upper_limit):
+            is_bounded = False
+            break
+
+        for i in range(enabled_count):
+            new_m = enabled_next[i].copy()
+            t_idx = int(enabled_t[i])
+            key = tuple(new_m.tolist())
+            existing_idx = marking_to_idx.get(key, -1)
+            if existing_idx == -1:
+                new_idx = len(visited)
+                visited.append(new_m)
+                marking_to_idx[key] = new_idx
+                edges.append([curr_idx, new_idx])
+                edge_transitions.append(t_idx)
+                if new_idx >= max_markings_to_explore - 1:
+                    is_bounded = False
+                    break
+                queue.append(new_idx)
+            else:
+                edges.append([curr_idx, existing_idx])
+                edge_transitions.append(t_idx)
+
+        if not is_bounded:
+            break
+
+    v_arr = np.array(visited, dtype=np.int64)
+    if edges:
+        e_arr = np.array(edges, dtype=np.int64)
+        t_arr = np.array(edge_transitions, dtype=np.int64)
+    else:
+        e_arr = np.empty((0, 2), dtype=np.int64)
+        t_arr = np.empty((0,), dtype=np.int64)
+    return v_arr, e_arr, t_arr, num_transitions, is_bounded
+
+
+def test_sparse_bfs_matches_dense_reference():
+    """Verify bit-exact equivalence between sparse BFS and dense reference across diverse nets."""
+    rng = np.random.default_rng(12345)
+    test_cases = []
+
+    # 1. Bounded cyclic net
+    pre_cyc = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int64)
+    post_cyc = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=np.int64)
+    m0_cyc = np.array([[2], [1], [0]], dtype=np.int64)
+    test_cases.append((np.hstack([pre_cyc, post_cyc, m0_cyc]), 10, 500))
+
+    # 2. Zero-pre-arc transition (source transition always enabled)
+    pre_zero = np.array([[0, 1], [0, 0]], dtype=np.int64)
+    post_zero = np.array([[1, 0], [0, 1]], dtype=np.int64)
+    m0_zero = np.array([[0], [0]], dtype=np.int64)
+    test_cases.append((np.hstack([pre_zero, post_zero, m0_zero]), 4, 50))
+
+    # 3. Unbounded net hitting max_markings_to_explore before place_upper_limit
+    test_cases.append((np.hstack([pre_zero, post_zero, m0_zero]), 50, 12))
+
+    # 4. Initial marking already exceeding place_upper_limit with enabled transition
+    pre_init_over = np.array([[0], [1]], dtype=np.int64)
+    post_init_over = np.array([[0], [0]], dtype=np.int64)
+    m0_init_over = np.array([[6], [1]], dtype=np.int64)
+    test_cases.append((np.hstack([pre_init_over, post_init_over, m0_init_over]), 5, 50))
+
+    # 5. Random sparse nets (bounded, cyclic, deadlocking, and unbounded)
+    for _ in range(80):
+        num_places = int(rng.integers(2, 16))
+        num_transitions = int(rng.integers(2, 16))
+        pre = (rng.random((num_places, num_transitions)) < 0.15).astype(np.int64) * rng.integers(
+            1, 3, size=(num_places, num_transitions)
+        )
+        post = (rng.random((num_places, num_transitions)) < 0.15).astype(np.int64) * rng.integers(
+            1, 3, size=(num_places, num_transitions)
+        )
+        m0 = rng.integers(0, 3, size=(num_places, 1), dtype=np.int64)
+        net = np.hstack([pre, post, m0])
+        test_cases.append((net, int(rng.integers(4, 12)), int(rng.integers(10, 120))))
+
+    for net, place_limit, max_markings in test_cases:
+        ref_v, ref_e, ref_t, ref_n, ref_b = _dense_reference_reachability_graph(
+            net, place_upper_limit=place_limit, max_markings_to_explore=max_markings
+        )
+        got_v, got_e, got_t, got_n, got_b = generate_reachability_graph(
+            net, place_upper_limit=place_limit, max_markings_to_explore=max_markings
+        )
+        assert got_b is ref_b
+        assert got_n == ref_n
+        assert got_v.dtype == ref_v.dtype
+        assert got_e.dtype == ref_e.dtype
+        assert got_t.dtype == ref_t.dtype
+        assert np.array_equal(got_v, ref_v)
+        assert np.array_equal(got_e, ref_e)
+        assert np.array_equal(got_t, ref_t)
+
+
+def test_return_unbounded_graph_flag(simple_petri_net):
+    """Verify return_unbounded_graph=False skips copying unbounded graphs while default preserves them."""
+    # Unbounded net: T1 -> P1 (zero pre-arc)
+    pre = np.array([[0], [0]], dtype=np.int64)
+    post = np.array([[1], [0]], dtype=np.int64)
+    initial_marking = np.array([[1], [0]], dtype=np.int64)
+    unbounded_net = np.hstack([pre, post, initial_marking])
+
+    # Default (return_unbounded_graph=True) preserves partial markings (place_upper_limit trigger)
+    v_def, e_def, t_def, n_def, b_def = generate_reachability_graph(
+        unbounded_net, place_upper_limit=5, max_markings_to_explore=50
+    )
+    assert b_def is False
+    assert n_def == 1
+    assert len(v_def) > 1
+    assert len(e_def) > 0
+    assert len(t_def) == len(e_def)
+
+    # return_unbounded_graph=False returns empty arrays with matching shapes and dtypes
+    v_skip, e_skip, t_skip, n_skip, b_skip = generate_reachability_graph(
+        unbounded_net, place_upper_limit=5, max_markings_to_explore=50, return_unbounded_graph=False
+    )
+    assert b_skip is False
+    assert n_skip == 1
+    assert v_skip.shape == (0, 2)
+    assert e_skip.shape == (0, 2)
+    assert t_skip.shape == (0,)
+    assert v_skip.dtype == np.int64
+    assert e_skip.dtype == np.int64
+    assert t_skip.dtype == np.int64
+
+    # Also test max_markings_to_explore trigger
+    v_max_def, _, _, _, b_max_def = generate_reachability_graph(
+        unbounded_net, place_upper_limit=50, max_markings_to_explore=5
+    )
+    assert b_max_def is False
+    assert len(v_max_def) == 5
+
+    v_max_skip, e_max_skip, t_max_skip, n_max_skip, b_max_skip = generate_reachability_graph(
+        unbounded_net, place_upper_limit=50, max_markings_to_explore=5, return_unbounded_graph=False
+    )
+    assert b_max_skip is False
+    assert n_max_skip == 1
+    assert v_max_skip.shape == (0, 2)
+    assert e_max_skip.shape == (0, 2)
+    assert t_max_skip.shape == (0,)
+
+    # Bounded net still returns full graph when return_unbounded_graph=False
+    v_b, e_b, t_b, n_b, is_b = generate_reachability_graph(simple_petri_net, return_unbounded_graph=False)
+    assert is_b is True
+    assert n_b == 1
+    assert len(v_b) == 2
+    assert len(e_b) == 1
+    assert len(t_b) == 1
+
+
+def test_scratchpad_memory_bounded_across_many_shapes():
+    """Evaluate hundreds of distinct (num_places, num_transitions) shapes in one thread and verify O(1) memory."""
+    from spn_datasets.generator import ArrivableGraph
+
+    # Reset thread-local scratchpad attributes for a clean measurement
+    for attr in list(ArrivableGraph._scratchpad.__dict__.keys()):
+        delattr(ArrivableGraph._scratchpad, attr)
+
+    rng = np.random.default_rng(7)
+    distinct_shapes = 0
+    for num_places in range(5, 25):
+        for num_transitions in range(5, 25):
+            pre = np.zeros((num_places, num_transitions), dtype=np.int64)
+            post = np.zeros((num_places, num_transitions), dtype=np.int64)
+            pre[0, 0] = 1
+            post[1, 0] = 1
+            m0 = np.zeros((num_places, 1), dtype=np.int64)
+            m0[0, 0] = int(rng.integers(1, 3))
+            net = np.hstack([pre, post, m0])
+            generate_reachability_graph(net, place_upper_limit=10, max_markings_to_explore=500)
+            distinct_shapes += 1
+
+    assert distinct_shapes == 400
+    assert not hasattr(ArrivableGraph._scratchpad, "cache")
+
+    total_bytes = sum(val.nbytes for val in ArrivableGraph._scratchpad.__dict__.values() if isinstance(val, np.ndarray))
+    # Single high-water-mark allocation for max_markings=500, num_places=24, num_transitions=24 is < 1 MiB
+    assert total_bytes < 1024 * 1024
