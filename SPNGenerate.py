@@ -29,8 +29,11 @@ def generate_single_spn(config):
         dict or None: A dictionary containing the SPN data, or None if generation fails.
     """
     generation_method = config.get("generation_method", "random")
-    if generation_method not in ("random", "modular_refinement"):
-        raise ValueError(f"Unknown generation_method: {generation_method}")
+    if generation_method not in ("random", "p_invariant", "modular_refinement"):
+        raise ValueError(
+            f"Unknown generation_method '{generation_method}'. "
+            "Expected 'random', 'p_invariant', or 'modular_refinement'."
+        )
 
     max_attempts = 100
     for _ in range(max_attempts):
@@ -39,7 +42,14 @@ def generate_single_spn(config):
             config["minimum_number_of_transitions"], config["maximum_number_of_transitions"] + 1
         )
 
-        if generation_method == "modular_refinement":
+        if generation_method == "p_invariant":
+            petri_matrix = PeGen.generate_p_invariant_petri_net(
+                place_num,
+                trans_num,
+                config.get("place_upper_bound", 10),
+                config.get("marks_upper_limit", 0),
+            )
+        elif generation_method == "modular_refinement":
             petri_matrix = PeGen.generate_modular_petri_net(place_num, trans_num)
         else:
             petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
@@ -126,8 +136,8 @@ def setup_arg_parser():
     generation_process_group.add_argument(
         "--generation_method",
         type=str,
-        choices=["random", "modular_refinement"],
-        help="Petri net generation method ('random' or 'modular_refinement').",
+        choices=["random", "p_invariant", "modular_refinement"],
+        help="Petri net generation method ('random', 'p_invariant', or 'modular_refinement').",
     )
     generation_process_group.add_argument("--enable_pruning", action="store_true", help="Enable pruning.")
     generation_process_group.add_argument("--enable_token_addition", action="store_true", help="Enable adding tokens.")

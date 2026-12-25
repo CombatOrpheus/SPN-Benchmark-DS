@@ -266,22 +266,31 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
 
 
 def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
-    """Solves for steady-state probabilities using bicgstab with a fallback to lsqr."""
+    """Solves for steady-state probabilities using direct solve for small square systems, with bicgstab/lsqr fallback."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
             # Direct dense solve is much faster and avoids BiCGSTAB breakdowns on small
-            # ergodic cyclic matrices (common in reversible modular-refinement SPNs).
+            # ergodic cyclic matrices (common in P-invariant and modular-refinement SPNs).
+            probs = None
             info = -1
+
             if A_sq.shape[0] == A_sq.shape[1]:
-                if A_sq.shape[0] <= 64:
+                if A_sq.shape[0] <= 128:
                     try:
-                        probs = np.linalg.solve(A_sq.toarray(), b_sq)
-                        info = 0
+                        A_dense = A_sq.toarray()
+                        cand = np.linalg.solve(A_dense, b_sq)
+                        if np.all(np.isfinite(cand)):
+                            res = np.linalg.norm(A_dense @ cand - b_sq)
+                            if res <= 1e-4 * (np.linalg.norm(b_sq) + 1.0):
+                                probs = cand
+                                info = 0
                     except np.linalg.LinAlgError:
-                        info = -1
+                        pass
+
                 if info != 0:
+                    # Fast, iterative solver (requires square matrix)
                     probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
 
             if info != 0:

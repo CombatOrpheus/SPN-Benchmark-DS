@@ -1,6 +1,7 @@
 import pytest
 from spn_datasets.generator.PetriGenerate import (
     generate_random_petri_net,
+    generate_p_invariant_petri_net,
     prune_petri_net,
     add_missing_connections,
     delete_excess_edges,
@@ -22,6 +23,15 @@ def test_benchmark_generate_random_petri_net(benchmark):
     benchmark(f)
 
 
+def test_benchmark_generate_p_invariant_petri_net(benchmark):
+    """Benchmark the generation of a P-invariant Petri net."""
+
+    def f():
+        generate_p_invariant_petri_net(10, 5, 10, 50)
+
+    benchmark(f)
+
+
 def test_benchmark_generate_reachability_graph(benchmark):
     """Benchmark the generation of a reachability graph."""
     petri_net = generate_random_petri_net(10, 5)
@@ -33,6 +43,7 @@ def test_benchmark_generate_reachability_graph(benchmark):
 
 
 from scipy.sparse import csr_array
+
 
 def test_benchmark_solve_for_steady_state(benchmark):
     """Benchmark solving for steady-state probabilities."""
@@ -91,10 +102,18 @@ def test_benchmark_get_enabled_transitions(benchmark):
     current_marking_vector = np.random.randint(0, 5, size=(num_places,)).astype(np.int64)
 
     # warmup
-    scratch_enabled = np.empty(pre_condition_matrix.shape[1], dtype=np.int64); scratch_new_marks = np.empty((pre_condition_matrix.shape[1], pre_condition_matrix.shape[0]), dtype=np.int64); get_enabled_transitions(pre_condition_matrix, change_matrix, current_marking_vector, scratch_enabled, scratch_new_marks)
+    scratch_enabled = np.empty(pre_condition_matrix.shape[1], dtype=np.int64)
+    scratch_new_marks = np.empty((pre_condition_matrix.shape[1], pre_condition_matrix.shape[0]), dtype=np.int64)
+    get_enabled_transitions(
+        pre_condition_matrix, change_matrix, current_marking_vector, scratch_enabled, scratch_new_marks
+    )
 
     def f():
-        scratch_enabled = np.empty(pre_condition_matrix.shape[1], dtype=np.int64); scratch_new_marks = np.empty((pre_condition_matrix.shape[1], pre_condition_matrix.shape[0]), dtype=np.int64); get_enabled_transitions(pre_condition_matrix, change_matrix, current_marking_vector, scratch_enabled, scratch_new_marks)
+        scratch_enabled = np.empty(pre_condition_matrix.shape[1], dtype=np.int64)
+        scratch_new_marks = np.empty((pre_condition_matrix.shape[1], pre_condition_matrix.shape[0]), dtype=np.int64)
+        get_enabled_transitions(
+            pre_condition_matrix, change_matrix, current_marking_vector, scratch_enabled, scratch_new_marks
+        )
 
     benchmark(f)
 

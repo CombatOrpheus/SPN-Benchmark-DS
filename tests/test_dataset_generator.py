@@ -89,6 +89,24 @@ class TestDatasetGenerator(unittest.TestCase):
 
     @patch("spn_datasets.generator.dataset_generator.PeGen")
     @patch("spn_datasets.generator.dataset_generator.SPN")
+    def test_generate_single_spn_p_invariant_dispatch(self, mock_spn, mock_pegen):
+        """Test that generation_method='p_invariant' dispatches to generate_p_invariant_petri_net without pruning."""
+        cfg = dict(self.config)
+        cfg["generation_method"] = "p_invariant"
+        gen = DatasetGenerator(cfg)
+
+        mock_pegen.generate_p_invariant_petri_net.return_value = np.zeros((5, 11), dtype=np.int32)
+        mock_spn.filter_spn.return_value = ({"petri_net": [[0]]}, True)
+
+        result = gen.generate_single_spn()
+        self.assertIsNotNone(result)
+        mock_pegen.generate_p_invariant_petri_net.assert_called_once()
+        mock_pegen.generate_random_petri_net.assert_not_called()
+        mock_pegen.prune_petri_net.assert_not_called()
+        mock_pegen.add_tokens_randomly.assert_not_called()
+
+    @patch("spn_datasets.generator.dataset_generator.PeGen")
+    @patch("spn_datasets.generator.dataset_generator.SPN")
     def test_generate_single_spn_modular_refinement_dispatch(self, mock_spn, mock_pegen):
         """Modular refinement dispatches to generate_modular_petri_net and skips random pruning/tokens."""
         cfg = dict(self.config)
@@ -106,11 +124,87 @@ class TestDatasetGenerator(unittest.TestCase):
         mock_pegen.add_tokens_randomly.assert_not_called()
 
     def test_generate_single_spn_invalid_method(self):
+        """Test that an invalid generation_method raises ValueError."""
         cfg = dict(self.config)
-        cfg["generation_method"] = "unsupported_method"
+        cfg["generation_method"] = "invalid_method"
         gen = DatasetGenerator(cfg)
         with self.assertRaises(ValueError):
             gen.generate_single_spn()
+
+    def test_generate_dataset_p_invariant_zero_unbounded_rejections(self):
+        """Test that DatasetGenerator with p_invariant produces 0 unbounded rejections in ArrivableGraph."""
+        from spn_datasets.generator import ArrivableGraph as ArrGra
+
+        cfg = {
+            "minimum_number_of_places": 5,
+            "maximum_number_of_places": 15,
+            "minimum_number_of_transitions": 4,
+            "maximum_number_of_transitions": 12,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 4,
+            "marks_upper_limit": 50,
+            "number_of_samples_to_generate": 30,
+            "number_of_parallel_jobs": 1,
+            "generation_method": "p_invariant",
+            "enable_pruning": True,
+            "enable_token_addition": True,
+            "enable_transformations": False,
+        }
+        gen = DatasetGenerator(cfg)
+
+        unbounded_count = 0
+        total_calls = 0
+        orig_rg = ArrGra.generate_reachability_graph
+
+        def wrapped_rg(*args, **kwargs):
+            nonlocal unbounded_count, total_calls
+            res = orig_rg(*args, **kwargs)
+            total_calls += 1
+            if not res[4]:
+                unbounded_count += 1
+            return res
+
+        with patch.object(ArrGra, "generate_reachability_graph", side_effect=wrapped_rg):
+            samples = gen.generate_dataset()
+
+        self.assertEqual(len(samples), 30)
+        self.assertGreater(total_calls, 0)
+        self.assertEqual(unbounded_count, 0)
+        for sample in samples:
+            self.assertGreaterEqual(len(sample["arr_vlist"]), cfg["marks_lower_limit"])
+            self.assertLessEqual(len(sample["arr_vlist"]), cfg["marks_upper_limit"])
+            self.assertLessEqual(sample["max_tokens"], cfg["place_upper_bound"])
+            self.assertIn("is_deadlock_free", sample)
+            self.assertIn("is_reversible", sample)
+            self.assertIn("is_safe", sample)
+
+    def test_spn_generate_cli_and_single_spn_p_invariant(self):
+        """Test SPNGenerate.py CLI argument parsing and generate_single_spn with p_invariant."""
+        import SPNGenerate
+
+        parser = SPNGenerate.setup_arg_parser()
+        args = parser.parse_args(["--generation_method", "p_invariant"])
+        self.assertEqual(args.generation_method, "p_invariant")
+
+        args_rand = parser.parse_args(["--generation_method", "random"])
+        self.assertEqual(args_rand.generation_method, "random")
+
+        cfg = {
+            "minimum_number_of_places": 5,
+            "maximum_number_of_places": 10,
+            "minimum_number_of_transitions": 4,
+            "maximum_number_of_transitions": 10,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 4,
+            "marks_upper_limit": 50,
+            "generation_method": "p_invariant",
+            "enable_pruning": True,
+            "enable_token_addition": True,
+        }
+        sample = SPNGenerate.generate_single_spn(cfg)
+        self.assertIsNotNone(sample)
+        self.assertIn("petri_net", sample)
+        self.assertLessEqual(sample["max_tokens"], cfg["place_upper_bound"])
 
     def test_generate_single_spn_modular_refinement_end_to_end(self):
         """End-to-end DatasetGenerator with modular_refinement yields bounded, live, reversible SPNs."""

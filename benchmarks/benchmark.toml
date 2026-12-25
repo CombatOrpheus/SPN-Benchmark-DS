@@ -11,6 +11,7 @@ maximum_number_of_transitions = 15
 place_upper_bound = 50
 marks_lower_limit = 10
 marks_upper_limit = 200
+generation_method = "p_invariant"
 enable_pruning = true
 enable_token_addition = true
 enable_transformations = false
