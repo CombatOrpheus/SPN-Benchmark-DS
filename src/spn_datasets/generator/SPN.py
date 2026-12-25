@@ -271,11 +271,18 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
-            # Fast, iterative solver (requires square matrix)
+            # Direct dense solve is much faster and avoids BiCGSTAB breakdowns on small
+            # ergodic cyclic matrices (common in reversible modular-refinement SPNs).
+            info = -1
             if A_sq.shape[0] == A_sq.shape[1]:
-                probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
-            else:
-                info = -1
+                if A_sq.shape[0] <= 64:
+                    try:
+                        probs = np.linalg.solve(A_sq.toarray(), b_sq)
+                        info = 0
+                    except np.linalg.LinAlgError:
+                        info = -1
+                if info != 0:
+                    probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
 
             if info != 0:
                 # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python

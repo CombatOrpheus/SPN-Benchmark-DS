@@ -28,6 +28,10 @@ def generate_single_spn(config):
     Returns:
         dict or None: A dictionary containing the SPN data, or None if generation fails.
     """
+    generation_method = config.get("generation_method", "random")
+    if generation_method not in ("random", "modular_refinement"):
+        raise ValueError(f"Unknown generation_method: {generation_method}")
+
     max_attempts = 100
     for _ in range(max_attempts):
         place_num = np.random.randint(config["minimum_number_of_places"], config["maximum_number_of_places"] + 1)
@@ -35,11 +39,14 @@ def generate_single_spn(config):
             config["minimum_number_of_transitions"], config["maximum_number_of_transitions"] + 1
         )
 
-        petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
-        if config.get("enable_pruning"):
-            petri_matrix = PeGen.prune_petri_net(petri_matrix)
-        if config.get("enable_token_addition"):
-            petri_matrix = PeGen.add_tokens_randomly(petri_matrix)
+        if generation_method == "modular_refinement":
+            petri_matrix = PeGen.generate_modular_petri_net(place_num, trans_num)
+        else:
+            petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
+            if config.get("enable_pruning"):
+                petri_matrix = PeGen.prune_petri_net(petri_matrix)
+            if config.get("enable_token_addition"):
+                petri_matrix = PeGen.add_tokens_randomly(petri_matrix)
 
         results, success = SPN.filter_spn(
             petri_matrix,
@@ -116,6 +123,12 @@ def setup_arg_parser():
 
     # Generation process arguments
     generation_process_group = parser.add_argument_group("Generation Process")
+    generation_process_group.add_argument(
+        "--generation_method",
+        type=str,
+        choices=["random", "modular_refinement"],
+        help="Petri net generation method ('random' or 'modular_refinement').",
+    )
     generation_process_group.add_argument("--enable_pruning", action="store_true", help="Enable pruning.")
     generation_process_group.add_argument("--enable_token_addition", action="store_true", help="Enable adding tokens.")
 

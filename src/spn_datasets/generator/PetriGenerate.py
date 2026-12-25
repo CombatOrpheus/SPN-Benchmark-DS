@@ -202,3 +202,919 @@ def add_tokens_randomly(petri_matrix):
     random_values = np.random.randint(0, 10, size=petri_matrix.shape[0])
     petri_matrix[:, -1] += (random_values <= 2).astype(np.int32)
     return petri_matrix
+
+
+def create_seed_petri_net() -> np.ndarray:
+    """Creates a minimal live, 1-bounded, reversible seed Petri net.
+
+    The seed net has 1 place and 1 transition connected in a self-loop
+    (p0 -> t0 -> p0) with a single initial token in p0.
+
+    Returns:
+        np.ndarray: An int32 matrix of shape (1, 3) representing [Pre | Post | M0].
+    """
+    return np.array([[1, 1, 1]], dtype=np.int32)
+
+
+def _split_matrix(petri_matrix: np.ndarray):
+    """Splits a (P, 2*T + 1) Petri net matrix into (pre, post, m0) int32 copies."""
+    mat = np.asarray(petri_matrix, dtype=np.int32)
+    num_transitions = (mat.shape[1] - 1) // 2
+    pre = mat[:, :num_transitions].copy()
+    post = mat[:, num_transitions : 2 * num_transitions].copy()
+    m0 = mat[:, -1].copy()
+    return pre, post, m0
+
+
+def _combine_matrix(pre: np.ndarray, post: np.ndarray, m0: np.ndarray) -> np.ndarray:
+    """Combines (pre, post, m0) into a single (P, 2*T + 1) int32 Petri net matrix."""
+    num_places, num_transitions = pre.shape
+    out = np.empty((num_places, 2 * num_transitions + 1), dtype=np.int32)
+    out[:, :num_transitions] = pre
+    out[:, num_transitions : 2 * num_transitions] = post
+    out[:, -1] = m0
+    return out
+
+
+def _normalize_p_invariant(p_invariant: np.ndarray) -> np.ndarray:
+    """Normalizes a strictly positive integer P-invariant by its GCD."""
+    g = int(np.gcd.reduce(p_invariant))
+    if g > 1:
+        return p_invariant // g
+    return p_invariant
+
+
+def refine_series_place(petri_matrix: np.ndarray, place_idx: int | None = None) -> np.ndarray:
+    """Applies series place expansion (ΔP = +1, ΔT = +1).
+
+    Exact inverse of Murata's Fusion of Series Places: splits a place ``p`` into
+    ``p -> t_new -> p_new`` by moving all outgoing arcs of ``p`` to ``p_new``.
+    Preserves structural boundedness, liveness, safeness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        place_idx: Optional index of the place to expand. Chosen randomly if None.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 1, 2*(T + 1) + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    p = int(np.random.randint(0, num_places)) if place_idx is None else int(place_idx)
+
+    new_pre = np.zeros((num_places + 1, num_transitions + 1), dtype=np.int32)
+    new_post = np.zeros((num_places + 1, num_transitions + 1), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 1, dtype=np.int32)
+
+    new_pre[:num_places, :num_transitions] = pre
+    new_post[:num_places, :num_transitions] = post
+    new_m0[:num_places] = m0
+
+    p_new = num_places
+    t_new = num_transitions
+
+    # Move all outgoing arcs of p to p_new
+    new_pre[p_new, :num_transitions] = new_pre[p, :num_transitions]
+    new_pre[p, :num_transitions] = 0
+
+    # Connect p -> t_new -> p_new
+    new_pre[p, t_new] = 1
+    new_post[p_new, t_new] = 1
+
+    # Optionally move tokens from p to p_new (preserves reversibility & marking invariants)
+    if new_m0[p] > 0 and np.random.rand() < 0.5:
+        new_m0[p_new] = new_m0[p]
+        new_m0[p] = 0
+
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def refine_series_transition(petri_matrix: np.ndarray, trans_idx: int | None = None) -> np.ndarray:
+    """Applies series transition expansion (ΔP = +1, ΔT = +1).
+
+    Exact inverse of Murata's Fusion of Series Transitions: splits a transition ``t``
+    into ``t -> p_new -> t_new`` by moving all output arcs of ``t`` to ``t_new``.
+    Preserves structural boundedness, liveness, safeness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        trans_idx: Optional index of the transition to expand. Chosen randomly if None.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 1, 2*(T + 1) + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    t = int(np.random.randint(0, num_transitions)) if trans_idx is None else int(trans_idx)
+
+    new_pre = np.zeros((num_places + 1, num_transitions + 1), dtype=np.int32)
+    new_post = np.zeros((num_places + 1, num_transitions + 1), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 1, dtype=np.int32)
+
+    new_pre[:num_places, :num_transitions] = pre
+    new_post[:num_places, :num_transitions] = post
+    new_m0[:num_places] = m0
+
+    p_new = num_places
+    t_new = num_transitions
+
+    # Move all output arcs of t to t_new
+    new_post[:num_places, t_new] = new_post[:num_places, t]
+    new_post[:num_places, t] = 0
+
+    # Connect t -> p_new -> t_new
+    new_post[p_new, t] = 1
+    new_pre[p_new, t_new] = 1
+
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def refine_parallel_branch(petri_matrix: np.ndarray, trans_idx: int | None = None) -> np.ndarray:
+    """Inserts a synchronized parallel fork-join branch on a transition (ΔP = +2, ΔT = +1).
+
+    Expands transition ``t`` into ``t -> {p_a, p_b} -> t_join`` where ``t_join`` inherits
+    all original outputs of ``t``. Subsequent refinements on ``p_a`` and ``p_b`` yield
+    genuine concurrent execution with synchronized join.
+    Preserves structural boundedness, liveness, safeness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        trans_idx: Optional index of the transition to expand. Chosen randomly if None.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 2, 2*(T + 1) + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    t = int(np.random.randint(0, num_transitions)) if trans_idx is None else int(trans_idx)
+
+    new_pre = np.zeros((num_places + 2, num_transitions + 1), dtype=np.int32)
+    new_post = np.zeros((num_places + 2, num_transitions + 1), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 2, dtype=np.int32)
+
+    new_pre[:num_places, :num_transitions] = pre
+    new_post[:num_places, :num_transitions] = post
+    new_m0[:num_places] = m0
+
+    p_a = num_places
+    p_b = num_places + 1
+    t_join = num_transitions
+
+    # Move original outputs of t to t_join
+    new_post[:num_places, t_join] = new_post[:num_places, t]
+    new_post[:num_places, t] = 0
+
+    # Fork from t to {p_a, p_b} and join into t_join
+    new_post[p_a, t] = 1
+    new_post[p_b, t] = 1
+    new_pre[p_a, t_join] = 1
+    new_pre[p_b, t_join] = 1
+
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def refine_choice_loop(petri_matrix: np.ndarray, place_idx: int | None = None) -> np.ndarray:
+    """Attaches a reversible choice detour loop to a place (ΔP = +1, ΔT = +2).
+
+    Adds ``p -> t_1 -> p_new -> t_2 -> p``, creating an OR-choice branch at ``p``
+    that can always return tokens to ``p`` via ``t_2``.
+    Preserves structural boundedness, liveness, safeness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        place_idx: Optional index of the anchor place. Chosen randomly if None.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 1, 2*(T + 2) + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    p = int(np.random.randint(0, num_places)) if place_idx is None else int(place_idx)
+
+    new_pre = np.zeros((num_places + 1, num_transitions + 2), dtype=np.int32)
+    new_post = np.zeros((num_places + 1, num_transitions + 2), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 1, dtype=np.int32)
+
+    new_pre[:num_places, :num_transitions] = pre
+    new_post[:num_places, :num_transitions] = post
+    new_m0[:num_places] = m0
+
+    p_new = num_places
+    t_enter = num_transitions
+    t_exit = num_transitions + 1
+
+    new_pre[p, t_enter] = 1
+    new_post[p_new, t_enter] = 1
+    new_pre[p_new, t_exit] = 1
+    new_post[p, t_exit] = 1
+
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def _find_pure_spath_pairs(pre: np.ndarray, post: np.ndarray):
+    """Finds (src, dst) place pairs connected by a directed path of pure 1-in/1-out transitions."""
+    num_places, num_transitions = pre.shape
+    adj = [[] for _ in range(num_places)]
+    existing_direct = set()
+
+    for t in range(num_transitions):
+        pre_col = pre[:, t]
+        post_col = post[:, t]
+        if int(pre_col.sum()) == 1 and int(post_col.sum()) == 1:
+            u = int(np.argmax(pre_col))
+            v = int(np.argmax(post_col))
+            if u != v:
+                adj[u].append(v)
+                existing_direct.add((u, v))
+
+    candidate_edges = []
+    for start in range(num_places):
+        if not adj[start]:
+            continue
+        visited = {start}
+        stack = list(adj[start])
+        while stack:
+            curr = stack.pop()
+            if curr in visited:
+                continue
+            visited.add(curr)
+            # Forward bypass (start -> curr) and backward retry (curr -> start)
+            if (start, curr) not in existing_direct:
+                candidate_edges.append((start, curr))
+            if (curr, start) not in existing_direct:
+                candidate_edges.append((curr, start))
+            for nxt in adj[curr]:
+                if nxt not in visited:
+                    stack.append(nxt)
+
+    return candidate_edges
+
+
+def refine_parallel_transition(petri_matrix: np.ndarray, trans_idx: int | None = None) -> np.ndarray:
+    """Inserts a property-preserving transition (ΔP = 0, ΔT = +1).
+
+    When ``trans_idx`` is None, prefers adding a non-duplicate forward bypass or
+    backward retry transition along a pure 1-in/1-out S-path. Falls back to
+    Murata's parallel transition duplication when no new S-path chord is available
+    (or when ``trans_idx`` is explicitly provided).
+    Preserves structural boundedness, liveness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        trans_idx: Optional index of a transition to duplicate directly.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P, 2*(T + 1) + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+
+    new_pre = np.zeros((num_places, num_transitions + 1), dtype=np.int32)
+    new_post = np.zeros((num_places, num_transitions + 1), dtype=np.int32)
+    new_pre[:, :num_transitions] = pre
+    new_post[:, :num_transitions] = post
+
+    t_new = num_transitions
+
+    if trans_idx is None:
+        candidate_edges = _find_pure_spath_pairs(pre, post)
+        if candidate_edges:
+            src, dst = candidate_edges[int(np.random.randint(0, len(candidate_edges)))]
+            new_pre[src, t_new] = 1
+            new_post[dst, t_new] = 1
+            return _combine_matrix(new_pre, new_post, m0)
+
+    t = int(np.random.randint(0, num_transitions)) if trans_idx is None else int(trans_idx)
+    new_pre[:, t_new] = pre[:, t]
+    new_post[:, t_new] = post[:, t]
+    return _combine_matrix(new_pre, new_post, m0)
+
+
+def refine_parallel_place(petri_matrix: np.ndarray, place_idx: int | None = None) -> np.ndarray:
+    """Inserts a synchronized parallel place (ΔP = +1, ΔT = 0).
+
+    Exact inverse of Murata's Fusion of Parallel Places: duplicates ``p`` with the
+    same input/output arcs and initial marking.
+    Preserves structural boundedness, liveness, safeness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        place_idx: Optional index of the place to duplicate. Chosen randomly if None.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 1, 2*T + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    p = int(np.random.randint(0, num_places)) if place_idx is None else int(place_idx)
+
+    new_pre = np.zeros((num_places + 1, num_transitions), dtype=np.int32)
+    new_post = np.zeros((num_places + 1, num_transitions), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 1, dtype=np.int32)
+
+    new_pre[:num_places, :] = pre
+    new_post[:num_places, :] = post
+    new_m0[:num_places] = m0
+
+    p_new = num_places
+    new_pre[p_new, :] = pre[p, :]
+    new_post[p_new, :] = post[p, :]
+    new_m0[p_new] = m0[p]
+
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def _find_resource_cycle_region(
+    pre: np.ndarray,
+    post: np.ndarray,
+    m0: np.ndarray,
+    p_invariant: np.ndarray,
+    max_capacity: int = 3,
+):
+    """Finds a valid place subset S for attaching a bounded complementary resource place."""
+    num_places, num_transitions = pre.shape
+    incidence = post - pre
+    total_weighted_tokens = int(np.dot(p_invariant, m0))
+
+    # Build pure 1-in/1-out adjacency to propose contiguous S-path regions of size 1..3
+    adj = [[] for _ in range(num_places)]
+    for t in range(num_transitions):
+        if int(pre[:, t].sum()) == 1 and int(post[:, t].sum()) == 1:
+            u = int(np.argmax(pre[:, t]))
+            v = int(np.argmax(post[:, t]))
+            if u != v:
+                adj[u].append(v)
+
+    candidate_subsets = []
+    # Single-place regions
+    for p in range(num_places):
+        candidate_subsets.append((p,))
+    # Multi-place contiguous S-path regions (length 2 or 3) for richer resource spans
+    if num_places >= 3:
+        for p in range(num_places):
+            for nxt in adj[p]:
+                if nxt != p:
+                    candidate_subsets.append((p, nxt))
+                    for nxt2 in adj[nxt]:
+                        if nxt2 != p and nxt2 != nxt:
+                            candidate_subsets.append((p, nxt, nxt2))
+
+    # Shuffle candidates for diversity
+    order = np.random.permutation(len(candidate_subsets))
+    valid_multi = []
+    valid_single = []
+
+    for idx in order:
+        subset = candidate_subsets[int(idx)]
+        if len(subset) >= num_places:
+            continue
+        delta = incidence[list(subset), :].sum(axis=0)
+        # Must have ordinary arc weights {-1, 0, 1} and both acquire and release transitions
+        if np.any(np.abs(delta) > 1):
+            continue
+        if not (np.any(delta == 1) and np.any(delta == -1)):
+            continue
+
+        min_weight = int(np.min(p_invariant[list(subset)]))
+        if min_weight <= 0:
+            continue
+        capacity = total_weighted_tokens // min_weight
+        init_in_subset = int(m0[list(subset)].sum())
+        if capacity < init_in_subset or capacity > max_capacity:
+            continue
+
+        if len(subset) >= 2:
+            valid_multi.append((subset, delta, capacity))
+        else:
+            valid_single.append((subset, delta, capacity))
+
+    if valid_multi:
+        return valid_multi[0]
+    if valid_single:
+        return valid_single[0]
+    return None
+
+
+def refine_resource_cycle(
+    petri_matrix: np.ndarray,
+    p_invariant: np.ndarray | None = None,
+    max_capacity: int = 3,
+) -> np.ndarray:
+    """Attaches a bounded complementary resource-cycle place (ΔP = +1, ΔT = 0).
+
+    Selects a non-trivial region ``S`` of places whose total token count is bounded
+    by ``capacity`` under the net's P-invariant, and adds a resource place ``p_res``
+    satisfying ``M[p_res] + sum_{p in S} M[p] = capacity``: transitions entering ``S``
+    acquire from ``p_res`` and transitions exiting ``S`` release to ``p_res``.
+    Falls back to ``refine_parallel_place`` if no eligible bounded region exists.
+    Preserves structural boundedness, liveness, reversibility, and connectivity.
+
+    Args:
+        petri_matrix: Petri net matrix of shape (P, 2*T + 1).
+        p_invariant: Optional strictly positive integer P-invariant vector of length P.
+        max_capacity: Maximum token capacity allowed for the resource place.
+
+    Returns:
+        np.ndarray: Refined int32 matrix of shape (P + 1, 2*T + 1).
+    """
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+
+    if p_invariant is None:
+        # Check if the all-ones vector is a valid P-invariant
+        if np.all((post - pre).sum(axis=0) == 0):
+            p_invariant = np.ones(num_places, dtype=np.int64)
+        else:
+            return refine_parallel_place(petri_matrix)
+
+    region = _find_resource_cycle_region(pre, post, m0, p_invariant, max_capacity=max_capacity)
+    if region is None:
+        return refine_parallel_place(petri_matrix)
+
+    subset, delta, capacity = region
+    new_pre = np.zeros((num_places + 1, num_transitions), dtype=np.int32)
+    new_post = np.zeros((num_places + 1, num_transitions), dtype=np.int32)
+    new_m0 = np.zeros(num_places + 1, dtype=np.int32)
+
+    new_pre[:num_places, :] = pre
+    new_post[:num_places, :] = post
+    new_m0[:num_places] = m0
+
+    p_res = num_places
+    for t in range(num_transitions):
+        if delta[t] == 1:
+            new_pre[p_res, t] = 1
+        elif delta[t] == -1:
+            new_post[p_res, t] = 1
+
+    new_m0[p_res] = int(capacity - int(m0[list(subset)].sum()))
+    return _combine_matrix(new_pre, new_post, new_m0)
+
+
+def _permute_petri_net(petri_matrix: np.ndarray) -> np.ndarray:
+    """Randomly permutes place rows and transition column pairs to remove ordering bias."""
+    pre, post, m0 = _split_matrix(petri_matrix)
+    num_places, num_transitions = pre.shape
+    p_perm = np.random.permutation(num_places)
+    t_perm = np.random.permutation(num_transitions)
+    pre_perm = pre[p_perm, :][:, t_perm]
+    post_perm = post[p_perm, :][:, t_perm]
+    m0_perm = m0[p_perm]
+    return _combine_matrix(pre_perm, post_perm, m0_perm)
+
+
+@numba.jit(nopython=True, cache=True)
+def _gcd_int64(a: int, b: int) -> int:
+    """Computes GCD of two non-negative int64 integers."""
+    while b != 0:
+        a, b = b, a % b
+    return a
+
+
+@numba.jit(nopython=True, cache=True)
+def _normalize_p_inv_inplace(p_inv, cur_p: int):
+    """Normalizes p_inv[:cur_p] in-place by its GCD."""
+    g = p_inv[0]
+    for i in range(1, cur_p):
+        g = _gcd_int64(g, p_inv[i])
+        if g == 1:
+            return
+    if g > 1:
+        for i in range(cur_p):
+            p_inv[i] //= g
+
+
+@numba.jit(nopython=True, cache=True)
+def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_fork_joins: int):
+    """Numba-compiled in-place stepwise motif refinement core."""
+    pre = np.zeros((num_places, num_transitions), dtype=np.int32)
+    post = np.zeros((num_places, num_transitions), dtype=np.int32)
+    m0 = np.zeros(num_places, dtype=np.int32)
+    p_inv = np.zeros(num_places, dtype=np.int64)
+
+    # Seed net: p0 -> t0 -> p0, M0[0] = 1
+    pre[0, 0] = 1
+    post[0, 0] = 1
+    m0[0] = 1
+    p_inv[0] = 1
+
+    cur_p = 1
+    cur_t = 1
+    fork_joins_used = 0
+
+    # Scratch buffers for S-path and resource-cycle searches
+    adj_count = np.empty(num_places, dtype=np.int32)
+    adj_dst = np.empty((num_places, num_places), dtype=np.int32)
+    direct_edge = np.empty((num_places, num_places), dtype=np.uint8)
+    visited = np.empty(num_places, dtype=np.uint8)
+    stack = np.empty(num_places, dtype=np.int32)
+    cand_src = np.empty(num_places * num_places * 2, dtype=np.int32)
+    cand_dst = np.empty(num_places * num_places * 2, dtype=np.int32)
+    delta = np.empty(num_transitions, dtype=np.int32)
+
+    # Rule IDs:
+    # 0: series_place (+1, +1)
+    # 1: series_transition (+1, +1)
+    # 2: parallel_branch (+2, +1)
+    # 3: choice_loop (+1, +2)
+    # 4: resource_cycle (+1, 0)
+    # 5: parallel_place (+1, 0)
+    # 6: parallel_transition (0, +1)
+    rule_ids = np.empty(7, dtype=np.int32)
+    rule_weights = np.empty(7, dtype=np.float64)
+
+    while cur_p < num_places or cur_t < num_transitions:
+        rem_p = num_places - cur_p
+        rem_t = num_transitions - cur_t
+
+        n_rules = 0
+        w_sum = 0.0
+
+        if rem_p >= 1 and rem_t >= 1:
+            rule_ids[n_rules] = 0
+            rule_weights[n_rules] = 3.0
+            w_sum += 3.0
+            n_rules += 1
+
+            rule_ids[n_rules] = 1
+            rule_weights[n_rules] = 2.5
+            w_sum += 2.5
+            n_rules += 1
+
+        if rem_p >= 2 and rem_t >= 1 and fork_joins_used < max_fork_joins and (rem_p > rem_t or cur_p >= 4):
+            w = 2.0 if rem_p > rem_t else 1.5
+            rule_ids[n_rules] = 2
+            rule_weights[n_rules] = w
+            w_sum += w
+            n_rules += 1
+
+        if rem_p >= 1 and rem_t >= 2 and (rem_t > rem_p or cur_p >= 4):
+            w = 2.0 if rem_t > rem_p else 1.2
+            rule_ids[n_rules] = 3
+            rule_weights[n_rules] = w
+            w_sum += w
+            n_rules += 1
+
+        if rem_p >= 1 and (rem_t == 0 or rem_p > rem_t):
+            w_rc = 2.0 if rem_t == 0 else 1.5
+            rule_ids[n_rules] = 4
+            rule_weights[n_rules] = w_rc
+            w_sum += w_rc
+            n_rules += 1
+
+            w_pp = 0.8 if rem_t == 0 else 0.5
+            rule_ids[n_rules] = 5
+            rule_weights[n_rules] = w_pp
+            w_sum += w_pp
+            n_rules += 1
+
+        if rem_t >= 1 and (rem_p == 0 or rem_t > rem_p):
+            w_pt = 2.5 if rem_p == 0 else 1.5
+            rule_ids[n_rules] = 6
+            rule_weights[n_rules] = w_pt
+            w_sum += w_pt
+            n_rules += 1
+
+        r = np.random.rand() * w_sum
+        acc = 0.0
+        chosen = rule_ids[n_rules - 1]
+        for i in range(n_rules):
+            acc += rule_weights[i]
+            if r <= acc:
+                chosen = rule_ids[i]
+                break
+
+        if chosen == 0:
+            # series_place: p -> t_new -> p_new
+            p = np.random.randint(0, cur_p)
+            p_new = cur_p
+            t_new = cur_t
+            for t in range(cur_t):
+                pre[p_new, t] = pre[p, t]
+                pre[p, t] = 0
+            pre[p, t_new] = 1
+            post[p_new, t_new] = 1
+            if m0[p] > 0 and np.random.rand() < 0.5:
+                m0[p_new] = m0[p]
+                m0[p] = 0
+            p_inv[p_new] = p_inv[p]
+            cur_p += 1
+            cur_t += 1
+
+        elif chosen == 1:
+            # series_transition: t -> p_new -> t_new
+            t = np.random.randint(0, cur_t)
+            p_new = cur_p
+            t_new = cur_t
+            new_w = np.int64(0)
+            for p in range(cur_p):
+                val = post[p, t]
+                if val != 0:
+                    new_w += p_inv[p] * val
+                    post[p, t_new] = val
+                    post[p, t] = 0
+            post[p_new, t] = 1
+            pre[p_new, t_new] = 1
+            p_inv[p_new] = new_w
+            cur_p += 1
+            cur_t += 1
+
+        elif chosen == 2:
+            # parallel_branch: t -> {p_a, p_b} -> t_join
+            t = np.random.randint(0, cur_t)
+            p_a = cur_p
+            p_b = cur_p + 1
+            t_join = cur_t
+            branch_w = np.int64(0)
+            for p in range(cur_p):
+                val = post[p, t]
+                if val != 0:
+                    branch_w += p_inv[p] * val
+                    post[p, t_join] = val
+                    post[p, t] = 0
+            post[p_a, t] = 1
+            post[p_b, t] = 1
+            pre[p_a, t_join] = 1
+            pre[p_b, t_join] = 1
+            for p in range(cur_p):
+                p_inv[p] *= 2
+            p_inv[p_a] = branch_w
+            p_inv[p_b] = branch_w
+            cur_p += 2
+            cur_t += 1
+            fork_joins_used += 1
+            _normalize_p_inv_inplace(p_inv, cur_p)
+
+        elif chosen == 3:
+            # choice_loop: p -> t_enter -> p_new -> t_exit -> p
+            p = np.random.randint(0, cur_p)
+            p_new = cur_p
+            t_enter = cur_t
+            t_exit = cur_t + 1
+            pre[p, t_enter] = 1
+            post[p_new, t_enter] = 1
+            pre[p_new, t_exit] = 1
+            post[p, t_exit] = 1
+            p_inv[p_new] = p_inv[p]
+            cur_p += 1
+            cur_t += 2
+
+        elif chosen == 4:
+            # resource_cycle: attach bounded complementary resource place
+            total_w = np.int64(0)
+            for p in range(cur_p):
+                total_w += p_inv[p] * m0[p]
+
+            # Build pure 1-in/1-out adjacency
+            for p in range(cur_p):
+                adj_count[p] = 0
+            for t in range(cur_t):
+                pre_sum = 0
+                post_sum = 0
+                u = -1
+                v = -1
+                for p in range(cur_p):
+                    if pre[p, t] != 0:
+                        pre_sum += pre[p, t]
+                        u = p
+                    if post[p, t] != 0:
+                        post_sum += post[p, t]
+                        v = p
+                if pre_sum == 1 and post_sum == 1 and u != v:
+                    # Avoid duplicate neighbor entries
+                    exists = False
+                    for k in range(adj_count[u]):
+                        if adj_dst[u, k] == v:
+                            exists = True
+                            break
+                    if not exists:
+                        adj_dst[u, adj_count[u]] = v
+                        adj_count[u] += 1
+
+            # Try random starting places for a 2-place region first, then 1-place region
+            found = False
+            sub_len = 0
+            sub0 = -1
+            sub1 = -1
+            chosen_cap = 0
+
+            p_order = np.random.permutation(cur_p)
+            if cur_p >= 3:
+                for idx in range(cur_p):
+                    p0 = p_order[idx]
+                    for k in range(adj_count[p0]):
+                        p1 = adj_dst[p0, k]
+                        if p1 == p0:
+                            continue
+                        min_w = p_inv[p0] if p_inv[p0] < p_inv[p1] else p_inv[p1]
+                        cap = total_w // min_w
+                        init_s = m0[p0] + m0[p1]
+                        if cap < init_s or cap > 3:
+                            continue
+                        ok = True
+                        has_pos = False
+                        has_neg = False
+                        for t in range(cur_t):
+                            d = (post[p0, t] - pre[p0, t]) + (post[p1, t] - pre[p1, t])
+                            delta[t] = d
+                            if d > 1 or d < -1:
+                                ok = False
+                                break
+                            if d == 1:
+                                has_pos = True
+                            elif d == -1:
+                                has_neg = True
+                        if ok and has_pos and has_neg:
+                            found = True
+                            sub_len = 2
+                            sub0 = p0
+                            sub1 = p1
+                            chosen_cap = int(cap)
+                            break
+                    if found:
+                        break
+
+            if not found and cur_p >= 2:
+                for idx in range(cur_p):
+                    p0 = p_order[idx]
+                    cap = total_w // p_inv[p0]
+                    init_s = m0[p0]
+                    if cap < init_s or cap > 3:
+                        continue
+                    ok = True
+                    has_pos = False
+                    has_neg = False
+                    for t in range(cur_t):
+                        d = post[p0, t] - pre[p0, t]
+                        delta[t] = d
+                        if d > 1 or d < -1:
+                            ok = False
+                            break
+                        if d == 1:
+                            has_pos = True
+                        elif d == -1:
+                            has_neg = True
+                    if ok and has_pos and has_neg:
+                        found = True
+                        sub_len = 1
+                        sub0 = p0
+                        chosen_cap = int(cap)
+                        break
+
+            if found:
+                p_res = cur_p
+                for t in range(cur_t):
+                    if delta[t] == 1:
+                        pre[p_res, t] = 1
+                    elif delta[t] == -1:
+                        post[p_res, t] = 1
+                init_s = m0[sub0] + (m0[sub1] if sub_len == 2 else 0)
+                m0[p_res] = chosen_cap - init_s
+                p_inv[sub0] += 1
+                if sub_len == 2:
+                    p_inv[sub1] += 1
+                p_inv[p_res] = 1
+                cur_p += 1
+                _normalize_p_inv_inplace(p_inv, cur_p)
+            else:
+                # Fallback to parallel_place
+                p = np.random.randint(0, cur_p)
+                p_new = cur_p
+                for t in range(cur_t):
+                    pre[p_new, t] = pre[p, t]
+                    post[p_new, t] = post[p, t]
+                m0[p_new] = m0[p]
+                half_w = p_inv[p]
+                for i in range(cur_p):
+                    p_inv[i] *= 2
+                p_inv[p] = half_w
+                p_inv[p_new] = half_w
+                cur_p += 1
+                _normalize_p_inv_inplace(p_inv, cur_p)
+
+        elif chosen == 5:
+            # parallel_place
+            p = np.random.randint(0, cur_p)
+            p_new = cur_p
+            for t in range(cur_t):
+                pre[p_new, t] = pre[p, t]
+                post[p_new, t] = post[p, t]
+            m0[p_new] = m0[p]
+            half_w = p_inv[p]
+            for i in range(cur_p):
+                p_inv[i] *= 2
+            p_inv[p] = half_w
+            p_inv[p_new] = half_w
+            cur_p += 1
+            _normalize_p_inv_inplace(p_inv, cur_p)
+
+        else:
+            # parallel_transition: prefer non-duplicate pure S-path bypass/retry
+            for p in range(cur_p):
+                adj_count[p] = 0
+                for q in range(cur_p):
+                    direct_edge[p, q] = 0
+
+            for t in range(cur_t):
+                pre_sum = 0
+                post_sum = 0
+                u = -1
+                v = -1
+                for p in range(cur_p):
+                    if pre[p, t] != 0:
+                        pre_sum += pre[p, t]
+                        u = p
+                    if post[p, t] != 0:
+                        post_sum += post[p, t]
+                        v = p
+                if pre_sum == 1 and post_sum == 1 and u != v:
+                    if direct_edge[u, v] == 0:
+                        direct_edge[u, v] = 1
+                        adj_dst[u, adj_count[u]] = v
+                        adj_count[u] += 1
+
+            n_cands = 0
+            for start in range(cur_p):
+                if adj_count[start] == 0:
+                    continue
+                for p in range(cur_p):
+                    visited[p] = 0
+                visited[start] = 1
+                top = 0
+                for k in range(adj_count[start]):
+                    stack[top] = adj_dst[start, k]
+                    top += 1
+                while top > 0:
+                    top -= 1
+                    curr = stack[top]
+                    if visited[curr] != 0:
+                        continue
+                    visited[curr] = 1
+                    if direct_edge[start, curr] == 0:
+                        cand_src[n_cands] = start
+                        cand_dst[n_cands] = curr
+                        n_cands += 1
+                    if direct_edge[curr, start] == 0:
+                        cand_src[n_cands] = curr
+                        cand_dst[n_cands] = start
+                        n_cands += 1
+                    for k in range(adj_count[curr]):
+                        nxt = adj_dst[curr, k]
+                        if visited[nxt] == 0:
+                            stack[top] = nxt
+                            top += 1
+
+            t_new = cur_t
+            if n_cands > 0:
+                pick = np.random.randint(0, n_cands)
+                pre[cand_src[pick], t_new] = 1
+                post[cand_dst[pick], t_new] = 1
+            else:
+                t = np.random.randint(0, cur_t)
+                for p in range(cur_p):
+                    pre[p, t_new] = pre[p, t]
+                    post[p, t_new] = post[p, t]
+            cur_t += 1
+
+    # Randomly permute place rows and transition columns to eliminate construction-order bias
+    p_perm = np.random.permutation(num_places)
+    t_perm = np.random.permutation(num_transitions)
+    out = np.empty((num_places, 2 * num_transitions + 1), dtype=np.int32)
+    for i in range(num_places):
+        pi = p_perm[i]
+        for j in range(num_transitions):
+            tj = t_perm[j]
+            out[i, j] = pre[pi, tj]
+            out[i, num_transitions + j] = post[pi, tj]
+        out[i, 2 * num_transitions] = m0[pi]
+
+    return out
+
+
+def generate_modular_petri_net(
+    num_places: int,
+    num_transitions: int,
+    max_fork_joins: int = 2,
+) -> np.ndarray:
+    """Generates a live, bounded, reversible Petri net via stepwise motif refinement.
+
+    Starts from a minimal live, 1-bounded, reversible seed net (1 place, 1 transition)
+    and iteratively applies property-preserving refinement rules until the exact
+    ``(num_places, num_transitions)`` target shape is reached.
+
+    Args:
+        num_places (int): Target number of places (must be >= 1).
+        num_transitions (int): Target number of transitions (must be >= 1).
+        max_fork_joins (int): Maximum number of synchronized fork-join splits to apply
+            (limits combinatorial state-space explosion while preserving concurrency).
+
+    Returns:
+        np.ndarray: An int32 Petri net matrix of shape ``(num_places, 2 * num_transitions + 1)``
+        in ``[Pre | Post | M0]`` format.
+
+    Raises:
+        ValueError: If ``num_places < 1`` or ``num_transitions < 1``.
+    """
+    if num_places < 1 or num_transitions < 1:
+        raise ValueError("num_places and num_transitions must be at least 1.")
+    return _generate_modular_petri_net_core(int(num_places), int(num_transitions), int(max_fork_joins))
