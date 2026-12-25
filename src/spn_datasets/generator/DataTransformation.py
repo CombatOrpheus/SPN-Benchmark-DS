@@ -46,9 +46,16 @@ def _generate_candidate_matrices(base_petri_matrix, config, max_candidates=None)
     if config.get("enable_add_place", False) and num_transitions > 0:
         operations.append(("add_place", np.random.randint(0, num_transitions * 2)))
 
-    # Limit the number of candidates to avoid excessive computation and matrix copying
-    if max_candidates is not None and len(operations) > max_candidates:
-        indices = np.random.choice(len(operations), max_candidates, replace=False)
+    # Shuffle candidate operations uniformly so early stopping does not bias toward
+    # earlier transformation types (e.g. delete_edge), and cap at max_candidates.
+    if max_candidates is not None and max_candidates <= 0:
+        return []
+
+    if operations:
+        if max_candidates is not None and len(operations) > max_candidates:
+            indices = np.random.choice(len(operations), max_candidates, replace=False)
+        else:
+            indices = np.random.permutation(len(operations))
         operations = [operations[i] for i in indices]
 
     candidate_matrices = []
@@ -121,6 +128,10 @@ def generate_petri_net_variations(petri_matrix, config):
     Returns:
         list: A list of dictionaries, each representing an augmented Petri net.
     """
+    max_transforms = config.get("maximum_transformations_per_sample")
+    if max_transforms is not None and max_transforms <= 0:
+        return []
+
     base_petri_matrix = np.asarray(petri_matrix)
     max_candidates = config.get("max_candidates_per_structure", 50)
     candidate_matrices = _generate_candidate_matrices(base_petri_matrix, config, max_candidates)
@@ -129,24 +140,76 @@ def generate_petri_net_variations(petri_matrix, config):
     place_bound = config.get("place_upper_bound", 10)
     marks_lower = config.get("marks_lower_limit", 4)
     marks_upper = config.get("marks_upper_limit", 500)
+    enable_rate_variations = config.get("enable_rate_variations", False)
+    num_rate_variations = config.get("num_rate_variations_per_structure", 5)
+
+    all_augmented_data = []
 
     if parallel_jobs == 1:
-        # Bolt Optimization: Avoid Joblib overhead for sequential execution
-        results = [SPN.filter_spn(matrix, place_bound, marks_lower, marks_upper) for matrix in candidate_matrices]
-    else:
+        # Bolt Optimization: Avoid Joblib overhead for sequential execution and stop
+        # evaluating candidates/rates as soon as maximum_transformations_per_sample is met.
+        for matrix in candidate_matrices:
+            if max_transforms is not None and len(all_augmented_data) >= max_transforms:
+                break
+            res, success = SPN.filter_spn(matrix, place_bound, marks_lower, marks_upper)
+            if not success:
+                continue
+            all_augmented_data.append(res)
+            if max_transforms is not None and len(all_augmented_data) >= max_transforms:
+                break
+            if enable_rate_variations and num_rate_variations > 0:
+                rate_budget = (
+                    min(num_rate_variations, max_transforms - len(all_augmented_data))
+                    if max_transforms is not None
+                    else num_rate_variations
+                )
+                if rate_budget > 0:
+                    rate_variations = _generate_rate_variations(res, rate_budget)
+                    if max_transforms is not None:
+                        rate_variations = rate_variations[:rate_budget]
+                    all_augmented_data.extend(rate_variations)
+        return all_augmented_data
+
+    if max_transforms is None:
         results = Parallel(n_jobs=parallel_jobs)(
             delayed(SPN.filter_spn)(matrix, place_bound, marks_lower, marks_upper) for matrix in candidate_matrices
         )
-    structural_variations = [res for res, success in results if success]
+        structural_variations = [res for res, success in results if success]
+        all_augmented_data.extend(structural_variations)
 
-    all_augmented_data = []
-    all_augmented_data.extend(structural_variations)
+        if enable_rate_variations and num_rate_variations > 0:
+            for base_variation in structural_variations:
+                rate_variations = _generate_rate_variations(base_variation, num_rate_variations)
+                all_augmented_data.extend(rate_variations)
+        return all_augmented_data
 
-    if config.get("enable_rate_variations", False):
-        num_rate_variations = config.get("num_rate_variations_per_structure", 5)
-        for base_variation in structural_variations:
-            rate_variations = _generate_rate_variations(base_variation, num_rate_variations)
-            all_augmented_data.extend(rate_variations)
+    # Bounded parallel mode: dispatch candidate matrices in batches sized from
+    # the remaining budget divided by expected variations per valid structure.
+    variations_per_structure = 1 + (num_rate_variations if (enable_rate_variations and num_rate_variations > 0) else 0)
+    idx = 0
+    total_candidates = len(candidate_matrices)
+    while idx < total_candidates and len(all_augmented_data) < max_transforms:
+        remaining = max_transforms - len(all_augmented_data)
+        batch_size = max(1, (remaining + variations_per_structure - 1) // variations_per_structure)
+        batch = candidate_matrices[idx : idx + batch_size]
+        idx += len(batch)
+
+        results = Parallel(n_jobs=parallel_jobs)(
+            delayed(SPN.filter_spn)(matrix, place_bound, marks_lower, marks_upper) for matrix in batch
+        )
+        for res, success in results:
+            if not success:
+                continue
+            if len(all_augmented_data) >= max_transforms:
+                break
+            all_augmented_data.append(res)
+            if len(all_augmented_data) >= max_transforms:
+                break
+            if enable_rate_variations and num_rate_variations > 0:
+                rate_budget = min(num_rate_variations, max_transforms - len(all_augmented_data))
+                if rate_budget > 0:
+                    rate_variations = _generate_rate_variations(res, rate_budget)
+                    all_augmented_data.extend(rate_variations[:rate_budget])
 
     return all_augmented_data
 
