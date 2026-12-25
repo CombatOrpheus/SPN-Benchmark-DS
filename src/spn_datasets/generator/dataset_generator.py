@@ -30,8 +30,11 @@ class DatasetGenerator:
             A dictionary containing the SPN data, or None if generation fails.
         """
         generation_method = self.config.get("generation_method", "random")
-        if generation_method not in ("random", "p_invariant"):
-            raise ValueError(f"Unknown generation_method '{generation_method}'. Expected 'random' or 'p_invariant'.")
+        if generation_method not in ("random", "p_invariant", "modular_refinement"):
+            raise ValueError(
+                f"Unknown generation_method '{generation_method}'. "
+                "Expected 'random', 'p_invariant', or 'modular_refinement'."
+            )
 
         max_attempts = 100
         for _ in range(max_attempts):
@@ -51,6 +54,8 @@ class DatasetGenerator:
                     self.config.get("place_upper_bound", 10),
                     self.config.get("marks_upper_limit", 0),
                 )
+            elif generation_method == "modular_refinement":
+                petri_matrix = PeGen.generate_modular_petri_net(place_num, trans_num)
             else:
                 petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
 

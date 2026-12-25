@@ -271,6 +271,8 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
+            # Direct dense solve is much faster and avoids BiCGSTAB breakdowns on small
+            # ergodic cyclic matrices (common in P-invariant and modular-refinement SPNs).
             probs = None
             info = -1
 

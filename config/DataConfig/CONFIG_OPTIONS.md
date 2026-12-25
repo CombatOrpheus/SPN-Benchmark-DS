@@ -25,7 +25,7 @@ This file is used by the `SPNGenerate.py` script to control the generation of St
 - `marks_upper_limit`: The upper limit for the number of markings in the SPN.
 - `number_of_parallel_jobs`: The number of parallel jobs to use for data generation.
 - `number_of_samples_to_generate`: The number of SPN samples to generate.
-- `generation_method`: The Petri net generation method. Choices are `"p_invariant"` (structurally bounded via positive P-invariants) or `"random"` (legacy spanning-tree generator).
+- `generation_method`: The Petri net generation method. Choices are `"p_invariant"` (structurally bounded via positive P-invariants), `"modular_refinement"` (motif stepwise refinement), or `"random"` (legacy spanning-tree generator).
 - `enable_pruning`: A boolean indicating whether to prune the SPN.
 - `enable_token_addition`: A boolean indicating whether to add tokens to the SPN.
 - `maximum_number_of_places`: The maximum number of places in the SPN.
