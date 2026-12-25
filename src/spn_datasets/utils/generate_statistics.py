@@ -51,18 +51,71 @@ def load_data(filepath):
                     config = json.loads(hf.attrs["generation_config"])
 
                 dataset_group = hf.get("dataset_samples")
-                if dataset_group:
+                if dataset_group is not None:
                     for sample_name in dataset_group:
                         sample = dataset_group[sample_name]
-                        petri_net = sample["petri_net"][:]
-                        arr_vlist = sample["arr_vlist"][:]
+                        petri_net_shape = sample["petri_net"].shape
+                        arr_vlist_shape = sample["arr_vlist"].shape
+                        places = int(petri_net_shape[0]) if len(petri_net_shape) > 0 else 0
+                        transitions = (
+                            (int(petri_net_shape[1]) - 1) // 2
+                            if len(petri_net_shape) > 1 and petri_net_shape[1] > 0
+                            else 0
+                        )
+                        states = int(arr_vlist_shape[0]) if len(arr_vlist_shape) > 0 else 0
                         stats_list.append(
                             {
-                                "places": petri_net.shape[0],
-                                "transitions": (petri_net.shape[1] - 1) // 2,
-                                "states": len(arr_vlist),
+                                "places": places,
+                                "transitions": transitions,
+                                "states": states,
                             }
                         )
+                elif "petri_net_shapes" in hf and "arr_vlist_shapes" in hf:
+                    petri_net_shapes = hf["petri_net_shapes"][:]
+                    arr_vlist_shapes = hf["arr_vlist_shapes"][:]
+
+                    if (
+                        petri_net_shapes.ndim >= 1
+                        and arr_vlist_shapes.ndim >= 1
+                        and petri_net_shapes.shape[0] > 0
+                        and petri_net_shapes.shape[0] == arr_vlist_shapes.shape[0]
+                    ):
+                        num_samples = petri_net_shapes.shape[0]
+                        if petri_net_shapes.ndim == 1:
+                            places = petri_net_shapes.astype(np.int64, copy=False)
+                            transitions = np.zeros(num_samples, dtype=np.int64)
+                        else:
+                            places = (
+                                petri_net_shapes[:, 0].astype(np.int64, copy=False)
+                                if petri_net_shapes.shape[1] > 0
+                                else np.zeros(num_samples, dtype=np.int64)
+                            )
+                            if petri_net_shapes.shape[1] > 1:
+                                widths = petri_net_shapes[:, 1].astype(np.int64, copy=False)
+                                transitions = np.where(widths > 0, (widths - 1) // 2, 0)
+                            else:
+                                transitions = np.zeros(num_samples, dtype=np.int64)
+
+                        if arr_vlist_shapes.ndim == 1:
+                            states = arr_vlist_shapes.astype(np.int64, copy=False)
+                        else:
+                            states = (
+                                arr_vlist_shapes[:, 0].astype(np.int64, copy=False)
+                                if arr_vlist_shapes.shape[1] > 0
+                                else np.zeros(num_samples, dtype=np.int64)
+                            )
+
+                        import pandas as pd
+
+                        stats_df = pd.DataFrame(
+                            {
+                                "places": places,
+                                "transitions": transitions,
+                                "states": states,
+                            }
+                        )
+                        print(f"Successfully loaded {len(stats_df)} samples.")
+                        return stats_df, config
 
         elif file_ext == ".jsonl":
             with open(filepath, "r") as f:
@@ -119,14 +172,6 @@ def main():
     if stats_df.empty:
         print("No data loaded. Exiting.")
         return
-
-    if stats_df.empty:
-        print("No data loaded. Exiting.")
-        return
-
-    # Generate all the components for the report
-    plots = generate_plots(stats_df)
-    config_table_html = create_config_table(config)
 
     # Generate all the components for the report
     plots = generate_plots(stats_df)
