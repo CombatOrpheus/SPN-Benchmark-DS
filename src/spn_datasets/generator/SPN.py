@@ -659,7 +659,9 @@ def filter_spn(
         arc_transitions,
         num_transitions,
         is_bounded,
-    ) = ArrGra.generate_reachability_graph(petri_net_matrix, place_upper_bound, marks_upper_limit)
+    ) = ArrGra.generate_reachability_graph(
+        petri_net_matrix, place_upper_bound, marks_upper_limit, return_unbounded_graph=False
+    )
 
     if not is_bounded or vertices.size == 0 or len(vertices) < marks_lower_limit:
         return {}, False

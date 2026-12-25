@@ -13,43 +13,70 @@ _scratchpad = threading.local()
 
 
 def _get_scratchpad(max_markings, num_places, num_transitions):
-    key = (max_markings, num_places, num_transitions)
+    """Returns sliced views from a single grow-only thread-local scratchpad."""
+    needed_visited = max_markings * num_places
+    max_edges = max_markings * num_transitions
+    max_nnz = num_places * num_transitions
+    table_capacity = 1 << int(np.ceil(np.log2(max(16, max_markings * 2))))
 
-    if not hasattr(_scratchpad, "cache"):
-        _scratchpad.cache = {}
+    if not hasattr(_scratchpad, "visited_buf") or _scratchpad.visited_buf.size < needed_visited:
+        _scratchpad.visited_buf = np.empty(needed_visited, dtype=np.int64)
 
-    if key not in _scratchpad.cache:
-        visited = np.empty((max_markings, num_places), dtype=np.int64)
-        queue = np.empty(max_markings, dtype=np.int64)
-        max_edges = max_markings * num_transitions
-        reach_src = np.empty(max_edges, dtype=np.int64)
-        reach_dst = np.empty(max_edges, dtype=np.int64)
-        edge_indices = np.empty(max_edges, dtype=np.int64)
-        enabled_trans = np.empty(num_transitions, dtype=np.int64)
-        new_marks = np.empty((num_transitions, num_places), dtype=np.int64)
+    if not hasattr(_scratchpad, "queue") or _scratchpad.queue.size < max_markings:
+        _scratchpad.queue = np.empty(max_markings, dtype=np.int64)
 
-        # Flat open-addressing hash table with load factor <= 0.5
-        table_capacity = 1 << int(np.ceil(np.log2(max(16, max_markings * 2))))
-        table_keys = np.empty(table_capacity, dtype=np.uint64)
-        table_values = np.full(table_capacity, -1, dtype=np.int64)
-        used_slots = np.empty(max_markings + 1, dtype=np.int64)
-        num_used_ptr = np.zeros(1, dtype=np.int64)
+    if not hasattr(_scratchpad, "used_slots") or _scratchpad.used_slots.size < max_markings + 1:
+        _scratchpad.used_slots = np.empty(max_markings + 1, dtype=np.int64)
 
-        _scratchpad.cache[key] = (
-            visited,
-            queue,
-            reach_src,
-            reach_dst,
-            edge_indices,
-            enabled_trans,
-            new_marks,
-            table_keys,
-            table_values,
-            used_slots,
-            num_used_ptr,
-        )
+    if not hasattr(_scratchpad, "reach_src") or _scratchpad.reach_src.size < max_edges:
+        _scratchpad.reach_src = np.empty(max_edges, dtype=np.int64)
+        _scratchpad.reach_dst = np.empty(max_edges, dtype=np.int64)
+        _scratchpad.edge_indices = np.empty(max_edges, dtype=np.int64)
 
-    return _scratchpad.cache[key]
+    if not hasattr(_scratchpad, "enabled_trans") or _scratchpad.enabled_trans.size < num_transitions:
+        _scratchpad.enabled_trans = np.empty(num_transitions, dtype=np.int64)
+
+    if not hasattr(_scratchpad, "candidate_marking") or _scratchpad.candidate_marking.size < num_places:
+        _scratchpad.candidate_marking = np.empty(num_places, dtype=np.int64)
+
+    if not hasattr(_scratchpad, "pre_indptr") or _scratchpad.pre_indptr.size < num_transitions + 1:
+        _scratchpad.pre_indptr = np.empty(num_transitions + 1, dtype=np.int64)
+        _scratchpad.change_indptr = np.empty(num_transitions + 1, dtype=np.int64)
+
+    if not hasattr(_scratchpad, "pre_places") or _scratchpad.pre_places.size < max_nnz:
+        _scratchpad.pre_places = np.empty(max_nnz, dtype=np.int64)
+        _scratchpad.pre_weights = np.empty(max_nnz, dtype=np.int64)
+        _scratchpad.change_places = np.empty(max_nnz, dtype=np.int64)
+        _scratchpad.change_deltas = np.empty(max_nnz, dtype=np.int64)
+
+    if not hasattr(_scratchpad, "table_keys") or _scratchpad.table_keys.size < table_capacity:
+        _scratchpad.table_keys = np.empty(table_capacity, dtype=np.uint64)
+        _scratchpad.table_values = np.full(table_capacity, -1, dtype=np.int64)
+
+    if not hasattr(_scratchpad, "num_used_ptr"):
+        _scratchpad.num_used_ptr = np.zeros(1, dtype=np.int64)
+
+    visited = _scratchpad.visited_buf[:needed_visited].reshape(max_markings, num_places)
+
+    return (
+        visited,
+        _scratchpad.queue[:max_markings],
+        _scratchpad.reach_src[:max_edges],
+        _scratchpad.reach_dst[:max_edges],
+        _scratchpad.edge_indices[:max_edges],
+        _scratchpad.enabled_trans[:num_transitions],
+        _scratchpad.candidate_marking[:num_places],
+        _scratchpad.pre_indptr[: num_transitions + 1],
+        _scratchpad.pre_places[:max_nnz],
+        _scratchpad.pre_weights[:max_nnz],
+        _scratchpad.change_indptr[: num_transitions + 1],
+        _scratchpad.change_places[:max_nnz],
+        _scratchpad.change_deltas[:max_nnz],
+        _scratchpad.table_keys[:table_capacity],
+        _scratchpad.table_values[:table_capacity],
+        _scratchpad.used_slots[: max_markings + 1],
+        _scratchpad.num_used_ptr,
+    )
 
 
 @numba.jit(nopython=True, cache=True)
@@ -152,10 +179,46 @@ def _lookup_or_insert(
 
 
 @numba.jit(nopython=True, cache=True)
+def _extract_sparse_transitions(
+    pre_matrix,
+    post_matrix,
+    pre_indptr,
+    pre_places,
+    pre_weights,
+    change_indptr,
+    change_places,
+    change_deltas,
+):
+    """Extracts non-zero pre-condition arcs and non-zero deltas into CSR arrays."""
+    num_places = pre_matrix.shape[0]
+    num_transitions = pre_matrix.shape[1]
+
+    pre_nnz = 0
+    change_nnz = 0
+    pre_indptr[0] = 0
+    change_indptr[0] = 0
+
+    for t in range(num_transitions):
+        for p in range(num_places):
+            pre_val = np.int64(pre_matrix[p, t])
+            if pre_val != 0:
+                pre_places[pre_nnz] = p
+                pre_weights[pre_nnz] = pre_val
+                pre_nnz += 1
+            delta = np.int64(post_matrix[p, t]) - pre_val
+            if delta != 0:
+                change_places[change_nnz] = p
+                change_deltas[change_nnz] = delta
+                change_nnz += 1
+        pre_indptr[t + 1] = pre_nnz
+        change_indptr[t + 1] = change_nnz
+
+
+@numba.jit(nopython=True, cache=True)
 def _bfs_core(
     initial_marking,
     pre_matrix,
-    change_matrix,
+    post_matrix,
     place_upper_limit,
     max_markings_to_explore,
     visited_markings_array,
@@ -164,16 +227,40 @@ def _bfs_core(
     reachability_edges_dst,
     edge_transition_indices,
     scratch_enabled_transitions,
-    scratch_new_markings,
+    candidate_marking,
+    pre_indptr,
+    pre_places,
+    pre_weights,
+    change_indptr,
+    change_places,
+    change_deltas,
     table_keys,
     table_values,
     used_slots,
     num_used_ptr,
     table_mask,
 ):
-    """Core BFS loop optimized with Numba and flat open-addressing hash table."""
+    """Core BFS loop optimized with Numba, sparse CSR transitions, and flat open-addressing hash table."""
     num_places = initial_marking.shape[0]
+    num_transitions = pre_matrix.shape[1]
     num_used_ptr[0] = 0
+
+    _extract_sparse_transitions(
+        pre_matrix,
+        post_matrix,
+        pre_indptr,
+        pre_places,
+        pre_weights,
+        change_indptr,
+        change_places,
+        change_deltas,
+    )
+
+    initial_exceeds_limit = False
+    for p in range(num_places):
+        if initial_marking[p] > place_upper_limit:
+            initial_exceeds_limit = True
+            break
 
     marking_index_counter = 0
     visited_markings_array[0] = initial_marking
@@ -196,7 +283,6 @@ def _bfs_core(
     head = 0
     tail = 1
 
-    num_transitions = pre_matrix.shape[1]
     edge_count = 0
     is_bounded = True
 
@@ -209,33 +295,66 @@ def _bfs_core(
             is_bounded = False
             break
 
-        enabled_count = get_enabled_transitions(
-            pre_matrix, change_matrix, current_marking, scratch_enabled_transitions, scratch_new_markings
-        )
-        enabled_next_markings = scratch_new_markings[:enabled_count]
-        enabled_transition_indices = scratch_enabled_transitions[:enabled_count]
+        # Find enabled transitions by scanning only non-zero input arcs
+        enabled_count = 0
+        for t in range(num_transitions):
+            is_enabled = True
+            p_start = pre_indptr[t]
+            p_end = pre_indptr[t + 1]
+            for idx in range(p_start, p_end):
+                if current_marking[pre_places[idx]] < pre_weights[idx]:
+                    is_enabled = False
+                    break
+            if is_enabled:
+                scratch_enabled_transitions[enabled_count] = t
+                enabled_count += 1
 
-        # ⚡ Bolt Optimization: Replace `np.any(enabled_next_markings > place_upper_limit)`
-        # with explicit nested loops. Numba compiles NumPy high-level reduction operators
-        # by first allocating the intermediate boolean mask and evaluating it entirely
-        # before reducing. Explicit loops avoid allocation and support early exit.
-        if enabled_next_markings.size > 0:
+        # Check place_upper_limit across all enabled transitions using only positive non-zero deltas
+        # before inserting any new markings or edges from current_marking.
+        if enabled_count > 0:
             exceeds_limit = False
-            for i in range(enabled_next_markings.shape[0]):
-                for j in range(enabled_next_markings.shape[1]):
-                    if enabled_next_markings[i, j] > place_upper_limit:
+            for i in range(enabled_count):
+                t = scratch_enabled_transitions[i]
+                c_start = change_indptr[t]
+                c_end = change_indptr[t + 1]
+                for idx in range(c_start, c_end):
+                    delta = change_deltas[idx]
+                    if delta > 0 and current_marking[change_places[idx]] + delta > place_upper_limit:
                         exceeds_limit = True
                         break
                 if exceeds_limit:
                     break
+
+            if not exceeds_limit and initial_exceeds_limit and current_marking_index == 0:
+                for i in range(enabled_count):
+                    t = scratch_enabled_transitions[i]
+                    for p in range(num_places):
+                        candidate_marking[p] = current_marking[p]
+                    c_start = change_indptr[t]
+                    c_end = change_indptr[t + 1]
+                    for idx in range(c_start, c_end):
+                        candidate_marking[change_places[idx]] += change_deltas[idx]
+                    for p in range(num_places):
+                        if candidate_marking[p] > place_upper_limit:
+                            exceeds_limit = True
+                            break
+                    if exceeds_limit:
+                        break
+
             if exceeds_limit:
                 is_bounded = False
                 break
 
-        for i in range(enabled_next_markings.shape[0]):
-            new_marking = enabled_next_markings[i]
-            enabled_transition_index = enabled_transition_indices[i]
-            new_marking_hash = fnv1a_hash(new_marking)
+        for i in range(enabled_count):
+            enabled_transition_index = scratch_enabled_transitions[i]
+            for p in range(num_places):
+                candidate_marking[p] = current_marking[p]
+            c_start = change_indptr[enabled_transition_index]
+            c_end = change_indptr[enabled_transition_index + 1]
+            for idx in range(c_start, c_end):
+                candidate_marking[change_places[idx]] += change_deltas[idx]
+
+            new_marking_hash = fnv1a_hash(candidate_marking)
 
             existing_index, slot = _lookup_or_insert(
                 table_keys,
@@ -243,7 +362,7 @@ def _bfs_core(
                 used_slots,
                 num_used_ptr,
                 visited_markings_array,
-                new_marking,
+                candidate_marking,
                 new_marking_hash,
                 table_mask,
                 num_places,
@@ -251,7 +370,8 @@ def _bfs_core(
 
             if existing_index == -1:
                 marking_index_counter += 1
-                visited_markings_array[marking_index_counter] = new_marking
+                for p in range(num_places):
+                    visited_markings_array[marking_index_counter, p] = candidate_marking[p]
                 table_values[slot] = marking_index_counter
 
                 if marking_index_counter >= max_markings_to_explore - 1:
@@ -292,7 +412,12 @@ def _bfs_core(
     )
 
 
-def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit=10, max_markings_to_explore=500):
+def generate_reachability_graph(
+    incidence_matrix_with_initial,
+    place_upper_limit=10,
+    max_markings_to_explore=500,
+    return_unbounded_graph=True,
+):
     """Generates the reachability graph of a Petri net using BFS.
 
     Args:
@@ -303,6 +428,9 @@ def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit
             place. Defaults to 10.
         max_markings_to_explore (int, optional): The maximum number of markings to
             explore. Defaults to 500.
+        return_unbounded_graph (bool, optional): If False and the net is unbounded,
+            skip copying partial graph arrays and return empty arrays with matching
+            shapes and dtypes. Defaults to True.
 
     Returns:
         tuple: A tuple containing:
@@ -317,7 +445,6 @@ def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit
     pre_matrix = incidence_matrix[:, :num_transitions]
     post_matrix = incidence_matrix[:, num_transitions:-1]
     initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int64)
-    change_matrix = post_matrix - pre_matrix
 
     num_places = initial_marking.shape[0]
     (
@@ -327,7 +454,13 @@ def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit
         scratch_reach_dst,
         scratch_edge_indices,
         scratch_enabled_trans,
-        scratch_new_marks,
+        scratch_candidate_marking,
+        scratch_pre_indptr,
+        scratch_pre_places,
+        scratch_pre_weights,
+        scratch_change_indptr,
+        scratch_change_places,
+        scratch_change_deltas,
         scratch_table_keys,
         scratch_table_values,
         scratch_used_slots,
@@ -339,7 +472,7 @@ def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit
     visited_markings_list, reach_src, reach_dst, edge_transition_indices, is_bounded = _bfs_core(
         initial_marking,
         pre_matrix,
-        change_matrix,
+        post_matrix,
         place_upper_limit,
         max_markings_to_explore,
         scratch_visited,
@@ -348,13 +481,28 @@ def generate_reachability_graph(incidence_matrix_with_initial, place_upper_limit
         scratch_reach_dst,
         scratch_edge_indices,
         scratch_enabled_trans,
-        scratch_new_marks,
+        scratch_candidate_marking,
+        scratch_pre_indptr,
+        scratch_pre_places,
+        scratch_pre_weights,
+        scratch_change_indptr,
+        scratch_change_places,
+        scratch_change_deltas,
         scratch_table_keys,
         scratch_table_values,
         scratch_used_slots,
         scratch_num_used_ptr,
         table_mask,
     )
+
+    if not is_bounded and not return_unbounded_graph:
+        return (
+            np.empty((0, num_places), dtype=np.int64),
+            np.empty((0, 2), dtype=np.int64),
+            np.empty((0,), dtype=np.int64),
+            num_transitions,
+            False,
+        )
 
     # Note: visited_markings_list, reach_src, etc. are views of the scratchpad.
     # To prevent issues if these arrays are modified later while the scratchpad is reused,
