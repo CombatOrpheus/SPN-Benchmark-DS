@@ -1,5 +1,14 @@
 import h5py
 
+DEFAULT_BATCH_SIZE = 64
+DEFAULT_RDCC_NBYTES = 16 * 1024 * 1024  # 16 MiB raw chunk cache
+
+
+def _decode_scalar(val):
+    if isinstance(val, bytes):
+        return val.decode("utf-8")
+    return val
+
 
 class SPNDataReader:
     """
@@ -12,56 +21,127 @@ class SPNDataReader:
 
     Args:
         hdf5_path (str): The path to the HDF5 file.
+        batch_size (int, optional): Number of contiguous samples to prefetch per
+            batch during sequential iteration over packed datasets. Defaults to 64.
+        rdcc_nbytes (int, optional): Size in bytes of the HDF5 raw data chunk
+            cache used when opening the file. Defaults to 16 MiB.
     """
 
-    def __init__(self, hdf5_path):
+    def __init__(self, hdf5_path, batch_size=DEFAULT_BATCH_SIZE, rdcc_nbytes=DEFAULT_RDCC_NBYTES):
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}.")
+        if isinstance(rdcc_nbytes, bool) or not isinstance(rdcc_nbytes, int) or rdcc_nbytes < 0:
+            raise ValueError(f"rdcc_nbytes must be a non-negative integer, got {rdcc_nbytes!r}.")
+
         self.hdf5_path = hdf5_path
+        self.batch_size = batch_size
+        self.rdcc_nbytes = rdcc_nbytes
+
         self._file = None
         self._sample_keys = None
         self._is_packed = False
         self._length = 0
         self._packed_keys = None
+        self._data_datasets = None
+        self._ptrs = None
+        self._shapes = None
+        self._scalar_datasets = None
+
+    @staticmethod
+    def _get_length_from_file(hf):
+        """Determines the number of samples from an open HDF5 file handle."""
+        if "dataset_samples" in hf:
+            return len(hf["dataset_samples"])
+
+        for key in hf.keys():
+            if key.endswith("_ptr"):
+                return hf[key].shape[0] - 1
+            elif not key.endswith("_data") and not key.endswith("_shapes"):
+                if hf[key].ndim > 0:
+                    return hf[key].shape[0]
+        return 0
+
+    @staticmethod
+    def _inspect_packed_file(hf):
+        """
+        Classifies packed array fields and scalar fields once, caches h5py.Dataset
+        handles, and preloads _ptr and _shapes index arrays into memory.
+        """
+        length = 0
+        packed_keys = set()
+        data_datasets = {}
+        ptrs = {}
+        shapes = {}
+        scalar_datasets = {}
+
+        all_keys = list(hf.keys())
+        ptr_bases = set()
+
+        for key in all_keys:
+            if key.endswith("_ptr"):
+                base = key[:-4]
+                ptr_bases.add(base)
+                packed_keys.add(base)
+                ptr_arr = hf[key][:]
+                ptrs[base] = ptr_arr
+                data_datasets[base] = hf[f"{base}_data"]
+                shapes[base] = hf[f"{base}_shapes"][:]
+                length = len(ptr_arr) - 1
+
+        for key in all_keys:
+            if key.endswith("_ptr") or key.endswith("_data") or key.endswith("_shapes"):
+                continue
+            if key in ptr_bases:
+                continue
+            ds = hf[key]
+            if ds.ndim > 0:
+                if length == 0:
+                    length = ds.shape[0]
+                packed_keys.add(key)
+                scalar_datasets[key] = ds
+
+        return length, packed_keys, data_datasets, ptrs, shapes, scalar_datasets
+
+    def _clear_cache(self):
+        self._file = None
+        self._sample_keys = None
+        self._is_packed = False
+        self._length = 0
+        self._packed_keys = None
+        self._data_datasets = None
+        self._ptrs = None
+        self._shapes = None
+        self._scalar_datasets = None
 
     def __enter__(self):
-        self._file = h5py.File(self.hdf5_path, "r")
-        # The samples are stored in the 'dataset_samples' group (old format)
-        # or as columnar datasets in the root group (new packed format)
-        if "dataset_samples" in self._file:
-            self._is_packed = False
-            self._sample_keys = sorted(self._file["dataset_samples"].keys())
-            self._length = len(self._sample_keys)
-        else:
-            self._is_packed = True
-            # Determine length from any dataset
-            self._length = 0
-            self._packed_keys = set()
-
-            for key in self._file.keys():
-                if key.endswith("_ptr"):
-                    self._length = self._file[key].shape[0] - 1
-                    base = key[:-4]
-                    self._packed_keys.add(base)
-                elif key.endswith("_data"):
-                    base = key[:-5]
-                    self._packed_keys.add(base)
-                elif key.endswith("_shapes"):
-                    base = key[:-7]
-                    self._packed_keys.add(base)
-                else:
-                    # Scalar dataset
-                    if self._file[key].ndim > 0:
-                        if self._length == 0:
-                            self._length = self._file[key].shape[0]
-                        self._packed_keys.add(key)
+        self._file = h5py.File(self.hdf5_path, "r", rdcc_nbytes=self.rdcc_nbytes)
+        try:
+            # The samples are stored in the 'dataset_samples' group (old format)
+            # or as columnar datasets in the root group (new packed format)
+            if "dataset_samples" in self._file:
+                self._is_packed = False
+                self._sample_keys = sorted(self._file["dataset_samples"].keys())
+                self._length = len(self._sample_keys)
+            else:
+                self._is_packed = True
+                (
+                    self._length,
+                    self._packed_keys,
+                    self._data_datasets,
+                    self._ptrs,
+                    self._shapes,
+                    self._scalar_datasets,
+                ) = self._inspect_packed_file(self._file)
+        except Exception:
+            self._file.close()
+            self._clear_cache()
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._file:
+        if self._file is not None:
             self._file.close()
-            self._file = None
-            self._sample_keys = None
-            self._length = 0
-            self._packed_keys = None
+        self._clear_cache()
 
     def __len__(self):
         """Returns the total number of samples in the dataset."""
@@ -70,16 +150,7 @@ class SPNDataReader:
 
         # If not in context manager, open file temporarily
         with h5py.File(self.hdf5_path, "r") as hf:
-            if "dataset_samples" in hf:
-                return len(hf["dataset_samples"])
-            else:
-                for key in hf.keys():
-                    if key.endswith("_ptr"):
-                        return hf[key].shape[0] - 1
-                    elif not key.endswith("_data") and not key.endswith("_shapes"):
-                        if hf[key].ndim > 0:
-                            return hf[key].shape[0]
-                return 0
+            return self._get_length_from_file(hf)
 
     def get_sample(self, index):
         """
@@ -91,74 +162,137 @@ class SPNDataReader:
         Returns:
             dict: A dictionary containing the data for the specified sample.
         """
-        # Determine length to check bounds.
-        # Note: __len__ opens file if not open, which is inefficient if called repeatedly.
-        # But for correctness we need length.
-        length = len(self)
-        if index < 0 or index >= length:
-            raise IndexError(f"Index {index} out of range (length {length}).")
-
         if self._file is None:
-            with h5py.File(self.hdf5_path, "r") as hf:
+            with h5py.File(self.hdf5_path, "r", rdcc_nbytes=self.rdcc_nbytes) as hf:
                 if "dataset_samples" in hf:
-                    sample_name = sorted(hf["dataset_samples"].keys())[index]
-                    sample_group = hf["dataset_samples"][sample_name]
+                    sample_keys = sorted(hf["dataset_samples"].keys())
+                    length = len(sample_keys)
+                    if index < 0 or index >= length:
+                        raise IndexError(f"Index {index} out of range (length {length}).")
+                    sample_group = hf["dataset_samples"][sample_keys[index]]
                     return {key: value[()] for key, value in sample_group.items()}
                 else:
+                    length = self._get_length_from_file(hf)
+                    if index < 0 or index >= length:
+                        raise IndexError(f"Index {index} out of range (length {length}).")
                     return self._get_packed_sample(hf, index)
+
+        length = self._length
+        if index < 0 or index >= length:
+            raise IndexError(f"Index {index} out of range (length {length}).")
 
         if not self._is_packed:
             sample_name = self._sample_keys[index]
             sample_group = self._file["dataset_samples"][sample_name]
             return {key: value[()] for key, value in sample_group.items()}
-        else:
-            return self._get_packed_sample(self._file, index)
+
+        return self._get_cached_packed_sample(index)
+
+    def _get_cached_packed_sample(self, index):
+        """Retrieves a single packed sample using cached dataset handles and index arrays."""
+        sample = {}
+        for key, data_ds in self._data_datasets.items():
+            ptr = self._ptrs[key]
+            start = int(ptr[index])
+            end = int(ptr[index + 1])
+            shape = tuple(self._shapes[key][index])
+            sample[key] = data_ds[start:end].reshape(shape)
+
+        for key, ds in self._scalar_datasets.items():
+            sample[key] = _decode_scalar(ds[index])
+
+        return sample
 
     def _get_packed_sample(self, hf, index):
-        """Helper to retrieve a sample from a packed HDF5 file."""
+        """Helper to retrieve a sample from a packed HDF5 file without cached metadata."""
         sample = {}
 
-        # Use cached keys if available (only in context manager)
-        keys = self._packed_keys
-
-        if keys is None:
-            # Determine keys dynamically if not cached
-            keys = set()
-            for k in hf.keys():
-                if k.endswith("_data"):
-                    keys.add(k[:-5])
-                elif k.endswith("_shapes"):
-                    keys.add(k[:-7])
-                elif k.endswith("_ptr"):
-                    keys.add(k[:-4])
-                else:
-                    keys.add(k)
+        # Determine keys dynamically
+        keys = set()
+        for k in hf.keys():
+            if k.endswith("_data"):
+                keys.add(k[:-5])
+            elif k.endswith("_shapes"):
+                keys.add(k[:-7])
+            elif k.endswith("_ptr"):
+                keys.add(k[:-4])
+            else:
+                keys.add(k)
 
         for key in keys:
             if f"{key}_ptr" in hf:
                 # Packed array field
                 ptr = hf[f"{key}_ptr"]
-                start = ptr[index]
-                end = ptr[index + 1]
+                start = int(ptr[index])
+                end = int(ptr[index + 1])
 
                 data_flat = hf[f"{key}_data"][start:end]
-                shape = hf[f"{key}_shapes"][index]
+                shape = tuple(hf[f"{key}_shapes"][index])
 
                 sample[key] = data_flat.reshape(shape)
             elif key in hf:
                 # Scalar field
                 ds = hf[key]
                 if ds.ndim > 0:
-                    val = ds[index]
-                    if isinstance(val, bytes):
-                        sample[key] = val.decode("utf-8")
-                    else:
-                        sample[key] = val
+                    sample[key] = _decode_scalar(ds[index])
         return sample
+
+    def _iter_packed(self, length, data_datasets, ptrs, shapes, scalar_datasets):
+        """Yields packed samples by prefetching contiguous batches per column."""
+        batch_size = self.batch_size
+        array_items = [(key, data_ds, ptrs[key], shapes[key]) for key, data_ds in data_datasets.items()]
+        scalar_items = list(scalar_datasets.items())
+
+        for batch_start in range(0, length, batch_size):
+            batch_end = min(batch_start + batch_size, length)
+
+            # Prefetch one contiguous slice per array field for the entire batch
+            batch_arrays = []
+            for key, data_ds, ptr, shape_arr in array_items:
+                elem_start = int(ptr[batch_start])
+                elem_end = int(ptr[batch_end])
+                batch_data = data_ds[elem_start:elem_end]
+                batch_arrays.append((key, batch_data, ptr, shape_arr, elem_start))
+
+            # Prefetch one contiguous slice per scalar field for the entire batch
+            batch_scalars = [(key, ds[batch_start:batch_end]) for key, ds in scalar_items]
+
+            for offset, i in enumerate(range(batch_start, batch_end)):
+                sample = {}
+                for key, batch_data, ptr, shape_arr, elem_start in batch_arrays:
+                    local_start = int(ptr[i]) - elem_start
+                    local_end = int(ptr[i + 1]) - elem_start
+                    sample[key] = batch_data[local_start:local_end].reshape(tuple(shape_arr[i]))
+                for key, scalar_slice in batch_scalars:
+                    sample[key] = _decode_scalar(scalar_slice[offset])
+                yield sample
 
     def __iter__(self):
         """
         Returns an iterator that yields one sample at a time.
         """
-        for i in range(len(self)):
-            yield self.get_sample(i)
+        if self._file is not None:
+            if self._is_packed:
+                yield from self._iter_packed(
+                    self._length,
+                    self._data_datasets,
+                    self._ptrs,
+                    self._shapes,
+                    self._scalar_datasets,
+                )
+            else:
+                samples_group = self._file["dataset_samples"]
+                for sample_name in self._sample_keys:
+                    sample_group = samples_group[sample_name]
+                    yield {key: value[()] for key, value in sample_group.items()}
+            return
+
+        with h5py.File(self.hdf5_path, "r", rdcc_nbytes=self.rdcc_nbytes) as hf:
+            if "dataset_samples" in hf:
+                samples_group = hf["dataset_samples"]
+                for sample_name in sorted(samples_group.keys()):
+                    sample_group = samples_group[sample_name]
+                    yield {key: value[()] for key, value in sample_group.items()}
+            else:
+                length, _, data_datasets, ptrs, shapes, scalar_datasets = self._inspect_packed_file(hf)
+                yield from self._iter_packed(length, data_datasets, ptrs, shapes, scalar_datasets)
