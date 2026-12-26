@@ -9,7 +9,7 @@ import warnings
 import numpy as np
 import numba
 from scipy.sparse import csc_array, coo_array
-from scipy.sparse.linalg import MatrixRankWarning, lsqr, bicgstab
+from scipy.sparse.linalg import MatrixRankWarning, lsqr, bicgstab, gmres, LinearOperator
 
 import threading
 
@@ -296,36 +296,125 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
     return marking_density_matrix, avg_tokens_per_place
 
 
+def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
+    """Solves a square system (n <= 512) using dense LU solve with SVD lstsq fallback."""
+    A_dense = A_sq.toarray()
+    try:
+        cand = np.linalg.solve(A_dense, b_sq)
+        if np.all(np.isfinite(cand)):
+            res = np.linalg.norm(A_dense @ cand - b_sq)
+            if res <= 1e-4 * (b_norm + 1.0):
+                return cand, 0
+    except np.linalg.LinAlgError:
+        pass
+
+    if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_dense @ b_sq - b_sq) <= 1e-5 * (b_norm + 1.0):
+        return b_sq.copy(), 0
+
+    try:
+        cand = np.linalg.lstsq(A_dense, b_sq, rcond=None)[0]
+        if np.all(np.isfinite(cand)):
+            res = np.linalg.norm(A_dense @ cand - b_sq)
+            if res <= 1e-3 * (b_norm + 1.0):
+                return cand, 0
+    except np.linalg.LinAlgError:
+        pass
+
+    return None, -1
+
+
+def _align_shifted_csr_rows(A_csr: csr_array, b_sq: np.ndarray) -> Tuple[csr_array, np.ndarray, np.ndarray]:
+    """Cyclically shifts the last row to row 0 if the generator diagonal is shifted off the main diagonal."""
+    n = A_csr.shape[0]
+    diag = A_csr.diagonal()
+    if np.count_nonzero(diag) < n / 2:
+        last_start = A_csr.indptr[n - 1]
+        last_end = A_csr.indptr[n]
+        last_len = last_end - last_start
+
+        new_data = np.concatenate((A_csr.data[last_start:last_end], A_csr.data[:last_start]))
+        new_indices = np.concatenate((A_csr.indices[last_start:last_end], A_csr.indices[:last_start]))
+        new_indptr = np.empty(n + 1, dtype=A_csr.indptr.dtype)
+        new_indptr[0] = 0
+        new_indptr[1:] = A_csr.indptr[:n] + last_len
+
+        A_work = csr_array((new_data, new_indices, new_indptr), shape=(n, n))
+        b_work = np.roll(b_sq, 1, axis=0)
+        return A_work, b_work, A_work.diagonal()
+
+    return A_csr, b_sq, diag
+
+
 def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
-    """Solves for steady-state probabilities using direct solve for small square systems, with bicgstab/lsqr fallback."""
+    """Solves for steady-state probabilities using adaptive dense and row-aligned preconditioned Krylov solvers."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
-            # Direct dense solve is much faster and avoids BiCGSTAB breakdowns on small
-            # ergodic cyclic matrices (common in P-invariant and modular-refinement SPNs).
             probs = None
             info = -1
+            m, n = A_sq.shape
 
-            if A_sq.shape[0] == A_sq.shape[1]:
-                if A_sq.shape[0] <= 128:
-                    try:
-                        A_dense = A_sq.toarray()
-                        cand = np.linalg.solve(A_dense, b_sq)
-                        if np.all(np.isfinite(cand)):
-                            res = np.linalg.norm(A_dense @ cand - b_sq)
-                            if res <= 1e-4 * (np.linalg.norm(b_sq) + 1.0):
-                                probs = cand
-                                info = 0
-                    except np.linalg.LinAlgError:
-                        pass
+            if m == n:
+                if n == 0:
+                    return None
 
-                if info != 0:
-                    # Fast, iterative solver (requires square matrix)
-                    probs, info = bicgstab(A_sq, b_sq, rtol=1e-5, atol=1e-5)
+                b_norm = np.linalg.norm(b_sq)
 
-            if info != 0:
-                # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python
+                # Fast path for small square systems (<= 128 states) and medium dense-in-CSR matrices
+                # (<= 512 states, fill density > 0.25) using dense LU solve with SVD lstsq fallback.
+                if n <= 128 or (n <= 512 and (A_sq.nnz / (n * n)) > 0.25):
+                    probs, info = _solve_dense_square(A_sq, b_sq, b_norm)
+                    if info != 0:
+                        return None
+                else:
+                    # Sparse square system with n > 128.
+                    A_csr = A_sq if isinstance(A_sq, csr_array) else A_sq.tocsr()
+
+                    # Fast check for absorbing final state where b_sq is already an exact solution.
+                    if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_csr @ b_sq - b_sq) <= 1e-5 * (b_norm + 1.0):
+                        probs = b_sq.copy()
+                        info = 0
+                    else:
+                        # Row-align shifted generator diagonal and run Jacobi-preconditioned BiCGSTAB
+                        # with a bounded iteration cap.
+                        A_work, b_work, diag = _align_shifted_csr_rows(A_csr, b_sq)
+
+                        inv_diag = np.ones(n, dtype=np.float64)
+                        nz_mask = np.abs(diag) > 1e-12
+                        inv_diag[nz_mask] = 1.0 / diag[nz_mask]
+                        M = LinearOperator((n, n), matvec=lambda v: inv_diag * v, dtype=np.float64)
+
+                        cand, info = bicgstab(A_work, b_work, rtol=1e-5, atol=1e-5, maxiter=min(200, n), M=M)
+                        if info == 0 and np.all(np.isfinite(cand)):
+                            probs = cand
+                        else:
+                            info = -1
+
+                        if info != 0:
+                            if n <= 512:
+                                # Bounded dense fallback (<= 2 MB) handles rank-deficient SPN matrices
+                                # cleanly without lsqr stalls.
+                                probs, info = _solve_dense_square(A_work, b_work, b_norm)
+                                if info != 0:
+                                    return None
+                            else:
+                                cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
+                                if info == 0 and np.all(np.isfinite(cand)):
+                                    probs = cand
+                                else:
+                                    info = -1
+
+                                if info != 0:
+                                    # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python
+                                    probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
+                                        A_work, b_work, atol=1e-5, btol=1e-5
+                                    )
+                                    if istop not in (1, 2):
+                                        return None
+                                    info = 0
+            else:
+                # Non-square system: lsqr is robust against over/under-determined matrices
                 probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
                     A_sq, b_sq, atol=1e-5, btol=1e-5
                 )

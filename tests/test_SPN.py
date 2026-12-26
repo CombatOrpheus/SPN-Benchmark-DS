@@ -140,12 +140,23 @@ def test_compute_state_equation_numba():
     scratch_data = np.empty((len(edges) * 2 + num_vertices) * 2, dtype=np.float64)
     scratch_indices = np.empty((len(edges) * 2 + num_vertices) * 2, dtype=np.int32)
 
-    num_nnz = _compute_state_equation_numba(num_vertices, edges, arc_transitions, lambda_values, scratch_nnz, scratch_indptr, scratch_cur, scratch_data, scratch_indices)
+    num_nnz = _compute_state_equation_numba(
+        num_vertices,
+        edges,
+        arc_transitions,
+        lambda_values,
+        scratch_nnz,
+        scratch_indptr,
+        scratch_cur,
+        scratch_data,
+        scratch_indices,
+    )
     data = scratch_data[:num_nnz]
     indices = scratch_indices[:num_nnz]
-    indptr = scratch_indptr[:num_vertices + 1]
+    indptr = scratch_indptr[: num_vertices + 1]
 
     from scipy.sparse import csr_array
+
     state_matrix = csr_array((data, indices, indptr), shape=(num_vertices, num_vertices)).toarray()
 
     expected_matrix = np.array([[2.0, 0.0], [1.0, 1.0]])
@@ -213,6 +224,119 @@ def test_compute_qualitative_properties_disconnected_reachability():
     # 2 cannot reach 0. So not reversible.
     assert props["is_reversible"] is False
     assert props["is_deadlock_free"] is True  # All nodes have outgoing edges.
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_large_full_rank_spn(n):
+    """Regression test: full-rank ergodic SPN systems at n=129, 256, 500 solve accurately and fast."""
+    import time
+
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    # Ergodic cycle with forward rate 2.0 and backward rate 1.0
+    forward_edges = np.column_stack((np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n))
+    backward_edges = np.column_stack(((np.arange(n, dtype=np.int32) + 1) % n, np.arange(n, dtype=np.int32)))
+    edges = np.vstack((forward_edges, backward_edges))
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+    lambda_values = np.array([2.0, 1.0], dtype=np.float64)
+
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+    assert A_sq.shape == (n, n)
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+    # Symmetric ring with uniform forward/backward rates has uniform steady-state 1/n
+    assert np.allclose(probs, np.full(n, 1.0 / n), atol=1e-3)
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_large_rank_deficient_spn(n):
+    """Regression test: rank-deficient SPN systems at n=129, 256, 500 solve cleanly with bounded latency."""
+    import time
+
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    mid = n // 2
+    # Two disconnected recurrent cycles (0..mid-1 and mid..n-1) => rank-deficient generator
+    # where state n-1 is non-absorbing so the dense SVD fallback path is exercised if Krylov stalls.
+    c1_src = np.arange(0, mid, dtype=np.int32)
+    c1_dst = (c1_src + 1) % mid
+    c2_src = np.arange(mid, n, dtype=np.int32)
+    c2_dst = mid + ((c2_src - mid + 1) % (n - mid))
+    edges = np.vstack((np.column_stack((c1_src, c1_dst)), np.column_stack((c2_src, c2_dst))))
+    arc_transitions = np.zeros(len(edges), dtype=np.int32)
+    lambda_values = np.array([3.0], dtype=np.float64)
+
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+    assert A_sq.shape == (n, n)
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_dense_in_csr_no_cliff(n):
+    """Regression test: medium dense-in-CSR matrices (129..500) avoid the n=129 latency cliff."""
+    import time
+    from scipy.sparse import csr_array
+
+    rng = np.random.default_rng(123 + n)
+    A_sq = csr_array(rng.random((n, n)))
+    b_sq = np.zeros(n, dtype=np.float64)
+    b_sq[-1] = 1.0
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert elapsed < 0.5
+
+
+def test_solve_for_steady_state_above_512_sparse_and_inconsistent():
+    """Test sparse n > 512 Krylov path and inconsistent n=129 system returning None."""
+    from scipy.sparse import csr_array
+
+    n = 600
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    edges = np.vstack(
+        (
+            np.column_stack((np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n)),
+            np.column_stack(((np.arange(n, dtype=np.int32) + 1) % n, np.arange(n, dtype=np.int32))),
+        )
+    )
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+    lambda_values = np.array([2.0, 1.0], dtype=np.float64)
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+
+    probs = solve_for_steady_state(A_sq, b_sq)
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+
+    # Inconsistent 129x129 zero matrix must return None
+    zero_mat = csr_array((129, 129), dtype=np.float64)
+    b_inconsistent = np.ones(129, dtype=np.float64)
+    assert solve_for_steady_state(zero_mat, b_inconsistent) is None
 
 
 def test_run_sgn_task_dense_fast_path_matches_csr_normal_graph():
