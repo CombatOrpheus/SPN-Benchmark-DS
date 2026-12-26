@@ -6,10 +6,11 @@ and the configuration used to generate it. The final output is an HTML file.
 """
 
 import argparse
-from pathlib import Path
-import json
 import base64
+import html
 from io import BytesIO
+import json
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -236,10 +237,24 @@ def create_config_table(config):
     if not config:
         return "<p>No configuration data found.</p>"
 
-    import pandas as pd
-
-    config_df = pd.DataFrame(list(config.items()), columns=["Parameter", "Value"])
-    html_table = config_df.to_html(index=False, border=0, classes="table table-striped mt-4")
+    rows = [
+        f"<tr><td>{html.escape(str(key))}</td><td>{html.escape(str(value))}</td></tr>" for key, value in config.items()
+    ]
+    rows_html = "\n        ".join(rows)
+    html_table = (
+        '<table class="table table-striped mt-4">\n'
+        '    <caption class="sr-only">Generation Configuration Parameters</caption>\n'
+        "    <thead>\n"
+        "        <tr>\n"
+        '            <th scope="col">Parameter</th>\n'
+        '            <th scope="col">Value</th>\n'
+        "        </tr>\n"
+        "    </thead>\n"
+        "    <tbody>\n"
+        f"        {rows_html}\n"
+        "    </tbody>\n"
+        "</table>"
+    )
     print("Generated configuration table.")
     return html_table
 
@@ -249,12 +264,14 @@ def generate_html_report(plots, config_table_html, output_path):
 
     plots_html = ""
     for title, base64_img in plots.items():
+        formatted_title = html.escape(title.replace("_", " ").title())
+        escaped_alt = html.escape(title)
         plots_html += f"""
         <div class="col-md-6 mb-4">
             <div class="card">
                 <div class="card-body">
-                    <h5 class="card-title text-center">{title.replace("_", " ").title()}</h5>
-                    <img src="{base64_img}" class="img-fluid" alt="{title}">
+                    <h3 class="card-title h5 text-center">{formatted_title}</h3>
+                    <img src="{base64_img}" class="img-fluid" alt="{escaped_alt}">
                 </div>
             </div>
         </div>
@@ -290,23 +307,27 @@ def generate_html_report(plots, config_table_html, output_path):
         </style>
     </head>
     <body>
-        <div class="container">
+        <main class="container">
             <h1 class="text-center mb-4">SPN Dataset Statistical Report</h1>
 
-            <h2 class="mt-5 mb-3">Generation Configuration</h2>
-            {config_table_html}
+            <section aria-labelledby="config-heading">
+                <h2 id="config-heading" class="mt-5 mb-3">Generation Configuration</h2>
+                {config_table_html}
+            </section>
 
-            <h2 class="mt-5 mb-3">Dataset Statistics</h2>
-            <div class="row">
-                {plots_html}
-            </div>
-        </div>
+            <section aria-labelledby="stats-heading">
+                <h2 id="stats-heading" class="mt-5 mb-3">Dataset Statistics</h2>
+                <div class="row">
+                    {plots_html}
+                </div>
+            </section>
+        </main>
     </body>
     </html>
     """
 
     try:
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             f.write(html_template)
     except IOError as e:
         print(f"Error writing HTML report to {output_path}: {e}")
