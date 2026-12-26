@@ -4,12 +4,13 @@ including computing state equations, calculating average markings, and
 generating SPN tasks.
 """
 
+import math
 from typing import Tuple, Dict, Any
 import warnings
 import numpy as np
 import numba
 from scipy.sparse import csc_array, coo_array
-from scipy.sparse.linalg import MatrixRankWarning, lsqr, bicgstab, gmres, LinearOperator
+from scipy.sparse.linalg import MatrixRankWarning, lsqr, gmres, LinearOperator
 
 import threading
 
@@ -88,6 +89,32 @@ def _get_avg_markings_scratchpad(num_places, max_token):
         _spn_scratchpad.avg_tokens_per_place,
         _spn_scratchpad.present_tokens,
         _spn_scratchpad.token_to_idx,
+    )
+
+
+def _get_bicgstab_scratchpad(n: int):
+    if not hasattr(_spn_scratchpad, "bicg_x") or _spn_scratchpad.bicg_x.size < n:
+        cap = n * 2
+        _spn_scratchpad.bicg_inv_diag = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_x = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_r = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_rtilde = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_p = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_phat = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_v = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_shat = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.bicg_t = np.empty(cap, dtype=np.float64)
+
+    return (
+        _spn_scratchpad.bicg_inv_diag,
+        _spn_scratchpad.bicg_x,
+        _spn_scratchpad.bicg_r,
+        _spn_scratchpad.bicg_rtilde,
+        _spn_scratchpad.bicg_p,
+        _spn_scratchpad.bicg_phat,
+        _spn_scratchpad.bicg_v,
+        _spn_scratchpad.bicg_shat,
+        _spn_scratchpad.bicg_t,
     )
 
 
@@ -296,6 +323,197 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
     return marking_density_matrix, avg_tokens_per_place
 
 
+@numba.njit(
+    numba.void(
+        numba.int64,
+        numba.float64[::1],
+        numba.int32[::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+)
+def _csr_matvec_numba(n, data, indices, indptr, x, out):
+    """Computes out = A @ x for an n x n CSR matrix without allocations."""
+    for i in range(n):
+        row_start = indptr[i]
+        row_end = indptr[i + 1]
+        acc = 0.0
+        for idx in range(row_start, row_end):
+            acc += data[idx] * x[indices[idx]]
+        out[i] = acc
+
+
+@numba.njit(
+    numba.int64(
+        numba.int64,
+        numba.float64[::1],
+        numba.int32[::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64,
+        numba.float64,
+        numba.int64,
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+)
+def _bicgstab_csr_jacobi_numba(
+    n,
+    data,
+    indices,
+    indptr,
+    diag,
+    b,
+    rtol,
+    atol,
+    maxiter,
+    inv_diag,
+    x,
+    r,
+    rtilde,
+    p,
+    phat,
+    v,
+    shat,
+    t,
+):
+    """Right-preconditioned Jacobi BiCGSTAB kernel on a CSR matrix.
+
+    Matches scipy.sparse.linalg.bicgstab convergence and update order.
+    Returns 0 on convergence, >0 if maxiter is reached without convergence,
+    and <0 on numerical breakdown or non-finite values.
+    """
+    for i in range(n):
+        d = diag[i]
+        if abs(d) > 1e-12:
+            inv_diag[i] = 1.0 / d
+        else:
+            inv_diag[i] = 1.0
+        bi = b[i]
+        x[i] = 0.0
+        r[i] = bi
+        rtilde[i] = bi
+
+    b_view = b[:n]
+    r_view = r[:n]
+    rtilde_view = rtilde[:n]
+    v_view = v[:n]
+    t_view = t[:n]
+
+    b_norm_sq = np.dot(b_view, b_view)
+    if not math.isfinite(b_norm_sq):
+        return -12
+
+    b_norm = math.sqrt(b_norm_sq)
+    if b_norm == 0.0:
+        return 0
+
+    tol = rtol * b_norm
+    if atol > tol:
+        tol = atol
+
+    # Matches scipy.sparse.linalg.bicgstab breakdown thresholds (eps**2 for float64)
+    rhotol = 4.930380657631324e-32
+    omegatol = rhotol
+
+    rho_prev = 1.0
+    alpha = 1.0
+    omega = 1.0
+
+    for iteration in range(maxiter):
+        r_norm_sq = np.dot(r_view, r_view)
+        if not math.isfinite(r_norm_sq):
+            return -12
+        if math.sqrt(r_norm_sq) < tol:
+            for i in range(n):
+                if not math.isfinite(x[i]):
+                    return -12
+            return 0
+
+        rho = np.dot(rtilde_view, r_view)
+        if not math.isfinite(rho) or abs(rho) < rhotol:
+            return -10
+
+        if iteration > 0:
+            if not math.isfinite(omega) or abs(omega) < omegatol:
+                return -11
+            beta = (rho / rho_prev) * (alpha / omega)
+            if not math.isfinite(beta):
+                return -11
+            for i in range(n):
+                p[i] = (p[i] - omega * v[i]) * beta + r[i]
+        else:
+            for i in range(n):
+                p[i] = r[i]
+
+        for i in range(n):
+            phat[i] = inv_diag[i] * p[i]
+
+        _csr_matvec_numba(n, data, indices, indptr, phat, v)
+
+        rv = np.dot(rtilde_view, v_view)
+        if rv == 0.0 or not math.isfinite(rv):
+            return -11
+
+        alpha = rho / rv
+        if not math.isfinite(alpha):
+            return -11
+
+        for i in range(n):
+            r[i] -= alpha * v[i]
+
+        s_norm_sq = np.dot(r_view, r_view)
+        if not math.isfinite(s_norm_sq):
+            return -12
+
+        if math.sqrt(s_norm_sq) < tol:
+            for i in range(n):
+                xi = x[i] + alpha * phat[i]
+                if not math.isfinite(xi):
+                    return -12
+                x[i] = xi
+            return 0
+
+        for i in range(n):
+            shat[i] = inv_diag[i] * r[i]
+
+        _csr_matvec_numba(n, data, indices, indptr, shat, t)
+
+        tt = np.dot(t_view, t_view)
+        if tt == 0.0 or not math.isfinite(tt):
+            return -11
+
+        ts = np.dot(t_view, r_view)
+        if not math.isfinite(ts):
+            return -11
+
+        omega = ts / tt
+        if not math.isfinite(omega):
+            return -11
+
+        for i in range(n):
+            x[i] += alpha * phat[i]
+            x[i] += omega * shat[i]
+            r[i] -= omega * t[i]
+
+        rho_prev = rho
+
+    return maxiter
+
+
 def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
     """Solves a square system (n <= 512) using dense LU solve with SVD lstsq fallback."""
     A_dense = A_sq.toarray()
@@ -376,18 +594,44 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
                         probs = b_sq.copy()
                         info = 0
                     else:
-                        # Row-align shifted generator diagonal and run Jacobi-preconditioned BiCGSTAB
-                        # with a bounded iteration cap.
+                        # Row-align shifted generator diagonal and run compiled Numba CSR
+                        # Jacobi-preconditioned BiCGSTAB with a bounded iteration cap.
                         A_work, b_work, diag = _align_shifted_csr_rows(A_csr, b_sq)
 
-                        inv_diag = np.ones(n, dtype=np.float64)
-                        nz_mask = np.abs(diag) > 1e-12
-                        inv_diag[nz_mask] = 1.0 / diag[nz_mask]
-                        M = LinearOperator((n, n), matvec=lambda v: inv_diag * v, dtype=np.float64)
+                        (
+                            scratch_inv_diag,
+                            scratch_x,
+                            scratch_r,
+                            scratch_rtilde,
+                            scratch_p,
+                            scratch_phat,
+                            scratch_v,
+                            scratch_shat,
+                            scratch_t,
+                        ) = _get_bicgstab_scratchpad(n)
 
-                        cand, info = bicgstab(A_work, b_work, rtol=1e-5, atol=1e-5, maxiter=min(200, n), M=M)
-                        if info == 0 and np.all(np.isfinite(cand)):
-                            probs = cand
+                        info = _bicgstab_csr_jacobi_numba(
+                            n,
+                            np.ascontiguousarray(A_work.data, dtype=np.float64),
+                            np.ascontiguousarray(A_work.indices, dtype=np.int32),
+                            np.ascontiguousarray(A_work.indptr, dtype=np.int32),
+                            np.ascontiguousarray(diag, dtype=np.float64),
+                            np.ascontiguousarray(b_work, dtype=np.float64),
+                            1e-5,
+                            1e-5,
+                            min(200, n),
+                            scratch_inv_diag,
+                            scratch_x,
+                            scratch_r,
+                            scratch_rtilde,
+                            scratch_p,
+                            scratch_phat,
+                            scratch_v,
+                            scratch_shat,
+                            scratch_t,
+                        )
+                        if info == 0:
+                            probs = scratch_x[:n].copy()
                         else:
                             info = -1
 
@@ -399,6 +643,8 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
                                 if info != 0:
                                     return None
                             else:
+                                inv_diag_gmres = scratch_inv_diag[:n].copy()
+                                M = LinearOperator((n, n), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
                                 cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
                                 if info == 0 and np.all(np.isfinite(cand)):
                                     probs = cand
