@@ -215,6 +215,11 @@ def _comb3(n):
 
 
 @numba.jit(nopython=True, cache=True)
+def _comb4(n):
+    return (n * (n + 1) * (n + 2) * (n + 3)) // 24
+
+
+@numba.jit(nopython=True, cache=True)
 def _wire_group_cycle(petri_matrix, num_transitions, group_places, group_trans):
     """Wires transitions in group_trans over places in group_places with balanced binary arcs.
 
@@ -284,7 +289,9 @@ def _wire_group_cycle(petri_matrix, num_transitions, group_places, group_trans):
 
 
 @numba.jit(nopython=True, cache=True)
-def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_bound=10, marks_upper_limit=0):
+def generate_p_invariant_petri_net(
+    num_places, num_transitions, place_upper_bound=10, marks_upper_limit=0, marks_lower_limit=0
+):
     """Generates a structurally bounded Petri net covered by strictly positive P-invariants.
 
     Constructs binary Pre and Post matrices such that every place belongs to at least one
@@ -299,6 +306,8 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
         place_upper_bound (int, optional): Maximum tokens allowed in any place. Defaults to 10.
         marks_upper_limit (int, optional): Optional upper limit on reachable markings used to
             keep token mass within combinatorial bounds. Defaults to 0 (no cap).
+        marks_lower_limit (int, optional): Optional lower limit on reachable markings used to
+            guide mode, partition, and token-mass selection. Defaults to 0 (no floor).
 
     Returns:
         np.ndarray: The generated Petri net matrix of shape (num_places, 2 * num_transitions + 1)
@@ -337,6 +346,35 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
     can_multi_group = (num_places >= 4) and (num_transitions >= 3) and (num_places <= 2 * num_transitions)
     can_weighted = (num_places >= 3) and (num_transitions >= num_places + 1) and (pub >= 2)
 
+    if marks_lower_limit > 0:
+        if can_multi_group:
+            min_bridges_m0 = num_places - num_transitions
+            if min_bridges_m0 < 1:
+                min_bridges_m0 = 1
+            if min_bridges_m0 > num_transitions:
+                min_bridges_m0 = num_transitions
+            has_m0 = False
+            for cand in range(2, num_places - 1):
+                n1_c = num_places - cand
+                if cand <= num_transitions and n1_c <= num_transitions:
+                    est_min = (min_bridges_m0 - 1) + (cand - min_bridges_m0 + 1) * (n1_c - min_bridges_m0 + 1)
+                    if est_min >= marks_lower_limit and (marks_upper_limit <= 0 or (cand * n1_c) < marks_upper_limit):
+                        has_m0 = True
+                        break
+            if not has_m0:
+                can_multi_group = False
+
+        if can_weighted:
+            has_m1 = False
+            for cand in range(2, num_places):
+                n2_c = num_places - cand
+                max_st = n2_c + _comb2(cand)
+                if max_st >= marks_lower_limit and (marks_upper_limit <= 0 or max_st < marks_upper_limit):
+                    has_m1 = True
+                    break
+            if not has_m1:
+                can_weighted = False
+
     r = np.random.rand()
     if can_multi_group and r < 0.45:
         mode = 0
@@ -349,12 +387,36 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
         max_n0 = num_places - 2
         valid_n0 = np.empty(max_n0, dtype=np.int32)
         vc = 0
+        min_bridges_m0 = num_places - num_transitions
+        if min_bridges_m0 < 1:
+            min_bridges_m0 = 1
+        if min_bridges_m0 > num_transitions:
+            min_bridges_m0 = num_transitions
+
         for cand in range(2, max_n0 + 1):
             n1 = num_places - cand
             if cand <= num_transitions and n1 <= num_transitions:
-                if marks_upper_limit <= 0 or (cand * n1) < marks_upper_limit:
+                upper_ok = marks_upper_limit <= 0 or (cand * n1) < marks_upper_limit
+                est_min = (min_bridges_m0 - 1) + (cand - min_bridges_m0 + 1) * (n1 - min_bridges_m0 + 1)
+                lower_ok = marks_lower_limit <= 0 or est_min >= marks_lower_limit
+                if upper_ok and lower_ok:
                     valid_n0[vc] = cand
                     vc += 1
+        if vc == 0 and marks_lower_limit > 0:
+            for cand in range(2, max_n0 + 1):
+                n1 = num_places - cand
+                if cand <= num_transitions and n1 <= num_transitions:
+                    upper_ok = marks_upper_limit <= 0 or (cand * n1) < marks_upper_limit
+                    if upper_ok and (cand * n1) >= marks_lower_limit:
+                        valid_n0[vc] = cand
+                        vc += 1
+        if vc == 0:
+            for cand in range(2, max_n0 + 1):
+                n1 = num_places - cand
+                if cand <= num_transitions and n1 <= num_transitions:
+                    if marks_upper_limit <= 0 or (cand * n1) < marks_upper_limit:
+                        valid_n0[vc] = cand
+                        vc += 1
         if vc == 0:
             for cand in range(2, max_n0 + 1):
                 n1 = num_places - cand
@@ -467,9 +529,18 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
         for cand in range(2, num_places):
             n2_c = num_places - cand
             max_st = n2_c + _comb2(cand)
-            if marks_upper_limit <= 0 or max_st < marks_upper_limit:
+            upper_ok = marks_upper_limit <= 0 or max_st < marks_upper_limit
+            lower_ok = marks_lower_limit <= 0 or max_st >= marks_lower_limit
+            if upper_ok and lower_ok:
                 valid_n1[vc] = cand
                 vc += 1
+        if vc == 0 and marks_lower_limit > 0:
+            for cand in range(2, num_places):
+                n2_c = num_places - cand
+                max_st = n2_c + _comb2(cand)
+                if marks_upper_limit <= 0 or max_st < marks_upper_limit:
+                    valid_n1[vc] = cand
+                    vc += 1
         if vc > 0:
             n1 = valid_n1[np.random.randint(0, vc)]
         else:
@@ -551,7 +622,13 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
 
     else:
         # Mode 2: Single P-invariant (y = all 1s), K = 1
-        _wire_group_cycle(petri_matrix, num_transitions, perm_p, perm_t)
+        use_parallel_copies = (marks_lower_limit > 0) and (num_places > num_transitions)
+        if use_parallel_copies:
+            eff_n = num_transitions
+            _wire_group_cycle(petri_matrix, num_transitions, perm_p[:eff_n], perm_t)
+        else:
+            eff_n = num_places
+            _wire_group_cycle(petri_matrix, num_transitions, perm_p, perm_t)
 
         req = 1
         for t in range(num_transitions):
@@ -562,27 +639,50 @@ def generate_p_invariant_petri_net(num_places, num_transitions, place_upper_boun
                 req = s
 
         max_c = min(pub, 3)
+        if marks_lower_limit > 0 and pub >= 4 and _comb3(eff_n) < marks_lower_limit:
+            max_c = 4
+
         if marks_upper_limit > 0:
-            if max_c >= 3 and _comb3(num_places) >= marks_upper_limit:
+            if max_c >= 4 and _comb4(eff_n) >= marks_upper_limit:
+                max_c = 3
+            if max_c >= 3 and _comb3(eff_n) >= marks_upper_limit:
                 max_c = 2
-            if max_c >= 2 and _comb2(num_places) >= marks_upper_limit:
+            if max_c >= 2 and _comb2(eff_n) >= marks_upper_limit:
                 max_c = 1
 
-        c_min = min(req, max_c)
-        if max_c >= 2 and c_min == 1 and (num_places <= 8 or np.random.rand() < 0.35):
+        c_floor = 1
+        if marks_lower_limit > 0:
+            if eff_n < marks_lower_limit:
+                c_floor = 2
+            if c_floor == 2 and _comb2(eff_n) < marks_lower_limit:
+                c_floor = 3
+            if c_floor == 3 and _comb3(eff_n) < marks_lower_limit:
+                c_floor = 4
+
+        c_req = req if req >= c_floor else c_floor
+        c_min = min(c_req, max_c)
+        if max_c >= 2 and c_min == 1 and (eff_n <= 8 or np.random.rand() < 0.35):
             c = 2
         else:
             c = c_min
 
         t_seed = perm_t[np.random.randint(0, num_transitions)]
         placed = 0
-        for p in range(num_places):
+        for i in range(eff_n):
+            p = perm_p[i]
             if petri_matrix[p, t_seed] > 0 and placed < c:
                 petri_matrix[p, -1] += 1
                 placed += 1
         while placed < c:
-            petri_matrix[perm_p[np.random.randint(0, num_places)], -1] += 1
+            petri_matrix[perm_p[np.random.randint(0, eff_n)], -1] += 1
             placed += 1
+
+        if use_parallel_copies:
+            for idx in range(eff_n, num_places):
+                p_extra = perm_p[idx]
+                p_src = perm_p[np.random.randint(0, eff_n)]
+                for col in range(2 * num_transitions + 1):
+                    petri_matrix[p_extra, col] = petri_matrix[p_src, col]
 
         return petri_matrix
 
@@ -1068,17 +1168,73 @@ def _normalize_p_inv_inplace(p_inv, cur_p: int):
 
 
 @numba.jit(nopython=True, cache=True)
-def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_fork_joins: int):
+def _generate_modular_petri_net_core(
+    num_places: int,
+    num_transitions: int,
+    max_fork_joins: int,
+    marks_lower_limit: int = 0,
+    marks_upper_limit: int = 0,
+    place_upper_bound: int = 10,
+):
     """Numba-compiled in-place stepwise motif refinement core."""
     pre = np.zeros((num_places, num_transitions), dtype=np.int32)
     post = np.zeros((num_places, num_transitions), dtype=np.int32)
     m0 = np.zeros(num_places, dtype=np.int32)
     p_inv = np.zeros(num_places, dtype=np.int64)
 
-    # Seed net: p0 -> t0 -> p0, M0[0] = 1
+    pub = place_upper_bound if place_upper_bound >= 1 else 1
+    eff_p = num_places if num_places < num_transitions else num_transitions
+    eff_max_fj = max_fork_joins
+    init_tokens = 1
+    boost_fork_join = False
+
+    if marks_lower_limit > 0 and eff_p >= 2:
+        n_fj = num_places if num_places < (num_transitions + 1) else (num_transitions + 1)
+        half_fj = (n_fj - 1) // 2
+        max_1tok_fj = 1 + half_fj * ((n_fj - 1) - half_fj)
+
+        if marks_lower_limit > eff_p:
+            # Check if 1-token concurrency with early fork-join has ample headroom
+            can_1tok_fj = (
+                num_places >= 3
+                and num_transitions >= 2
+                and max_fork_joins >= 1
+                and max_1tok_fj >= marks_lower_limit * 2 + 6
+            )
+            if can_1tok_fj:
+                boost_fork_join = True
+            else:
+                # Use bounded multi-token seeding within place_upper_bound and marks_upper_limit
+                max_k = pub if pub < 4 else 4
+                if marks_upper_limit > 0:
+                    if max_k >= 4 and _comb4(eff_p) >= marks_upper_limit:
+                        max_k = 3
+                    if max_k >= 3 and _comb3(eff_p) >= marks_upper_limit:
+                        max_k = 2
+                    if max_k >= 2 and _comb2(eff_p) >= marks_upper_limit:
+                        max_k = 1
+
+                req_k = 2
+                if _comb2(eff_p) < marks_lower_limit:
+                    req_k = 3
+                if req_k == 3 and _comb3(eff_p) < marks_lower_limit:
+                    req_k = 4
+
+                init_tokens = req_k if req_k <= max_k else max_k
+                if init_tokens >= 2:
+                    # Avoid fork-join combinatorial explosion when multi-token seeding is active
+                    eff_max_fj = 0
+                elif num_places >= 3 and num_transitions >= 2 and max_fork_joins >= 1:
+                    boost_fork_join = True
+        elif eff_p < marks_lower_limit + 2:
+            # Right at the marking floor with 1 token: avoid fork-joins that can shrink
+            # reachable states below eff_p if a branch stays length 1.
+            eff_max_fj = 0
+
+    # Seed net: p0 -> t0 -> p0, M0[0] = init_tokens
     pre[0, 0] = 1
     post[0, 0] = 1
-    m0[0] = 1
+    m0[0] = init_tokens
     p_inv[0] = 1
 
     cur_p = 1
@@ -1124,8 +1280,14 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
             w_sum += 2.5
             n_rules += 1
 
-        if rem_p >= 2 and rem_t >= 1 and fork_joins_used < max_fork_joins and (rem_p > rem_t or cur_p >= 4):
-            w = 2.0 if rem_p > rem_t else 1.5
+        can_fj_shape = rem_p >= 2 and rem_t >= 1 and fork_joins_used < eff_max_fj
+        if marks_lower_limit > 0 and rem_p < 4 and rem_p <= rem_t:
+            can_fj_shape = False
+        if can_fj_shape and (boost_fork_join or rem_p > rem_t or cur_p >= 4):
+            if boost_fork_join and fork_joins_used == 0:
+                w = 8.0
+            else:
+                w = 2.0 if rem_p > rem_t else 1.5
             rule_ids[n_rules] = 2
             rule_weights[n_rules] = w
             w_sum += w
@@ -1292,7 +1454,8 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
                         min_w = p_inv[p0] if p_inv[p0] < p_inv[p1] else p_inv[p1]
                         cap = total_w // min_w
                         init_s = m0[p0] + m0[p1]
-                        if cap < init_s or cap > 3:
+                        max_res_cap = 3 if pub >= 3 else pub
+                        if cap < init_s or cap > max_res_cap:
                             continue
                         ok = True
                         has_pos = False
@@ -1322,7 +1485,8 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
                     p0 = p_order[idx]
                     cap = total_w // p_inv[p0]
                     init_s = m0[p0]
-                    if cap < init_s or cap > 3:
+                    max_res_cap = 3 if pub >= 3 else pub
+                    if cap < init_s or cap > max_res_cap:
                         continue
                     ok = True
                     has_pos = False
@@ -1478,10 +1642,13 @@ def generate_modular_petri_net(
     num_places: int,
     num_transitions: int,
     max_fork_joins: int = 2,
+    marks_lower_limit: int = 0,
+    marks_upper_limit: int = 0,
+    place_upper_bound: int = 10,
 ) -> np.ndarray:
     """Generates a live, bounded, reversible Petri net via stepwise motif refinement.
 
-    Starts from a minimal live, 1-bounded, reversible seed net (1 place, 1 transition)
+    Starts from a minimal live, bounded, reversible seed net (1 place, 1 transition)
     and iteratively applies property-preserving refinement rules until the exact
     ``(num_places, num_transitions)`` target shape is reached.
 
@@ -1490,6 +1657,11 @@ def generate_modular_petri_net(
         num_transitions (int): Target number of transitions (must be >= 1).
         max_fork_joins (int): Maximum number of synchronized fork-join splits to apply
             (limits combinatorial state-space explosion while preserving concurrency).
+        marks_lower_limit (int, optional): Optional lower limit on reachable markings used to
+            prioritize early concurrency or bounded multi-token seeding. Defaults to 0 (no floor).
+        marks_upper_limit (int, optional): Optional upper limit on reachable markings used to
+            bound multi-token seeding. Defaults to 0 (no cap).
+        place_upper_bound (int, optional): Maximum tokens allowed in any place. Defaults to 10.
 
     Returns:
         np.ndarray: An int32 Petri net matrix of shape ``(num_places, 2 * num_transitions + 1)``
@@ -1500,4 +1672,11 @@ def generate_modular_petri_net(
     """
     if num_places < 1 or num_transitions < 1:
         raise ValueError("num_places and num_transitions must be at least 1.")
-    return _generate_modular_petri_net_core(int(num_places), int(num_transitions), int(max_fork_joins))
+    return _generate_modular_petri_net_core(
+        int(num_places),
+        int(num_transitions),
+        int(max_fork_joins),
+        int(marks_lower_limit),
+        int(marks_upper_limit),
+        int(place_upper_bound),
+    )

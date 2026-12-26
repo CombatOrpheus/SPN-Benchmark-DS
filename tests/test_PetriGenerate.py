@@ -335,3 +335,86 @@ def test_generate_modular_petri_net_structural_diversity():
 
     assert len(signatures) >= 5
     assert len(marking_counts) >= 4
+
+
+@pytest.mark.parametrize("marks_lower_limit", [10, 20])
+def test_generate_p_invariant_marking_floor_acceptance_and_invariants(marks_lower_limit):
+    """Verify p_invariant respects marks_lower_limit with high acceptance and preserves all structural invariants."""
+    np.random.seed(42)
+    accepted = 0
+    total = 120
+    pub = 50
+    marks_upper_limit = 200
+
+    for _ in range(total):
+        p = np.random.randint(5, 16)
+        t = np.random.randint(5, 16)
+        mat = generate_p_invariant_petri_net(p, t, pub, marks_upper_limit, marks_lower_limit)
+
+        assert mat.shape == (p, 2 * t + 1)
+        assert mat.dtype == np.int32
+        pre = mat[:, :t]
+        post = mat[:, t : 2 * t]
+        assert np.all((pre == 0) | (pre == 1))
+        assert np.all((post == 0) | (post == 1))
+        assert is_connected(mat)
+
+        y = _find_strictly_positive_p_invariant(mat)
+        assert y is not None
+        assert np.allclose(y @ (post - pre), 0.0, atol=1e-6)
+        assert np.all(mat[:, -1] <= pub)
+
+        vertices, _, _, _, is_bounded = generate_reachability_graph(
+            mat, place_upper_limit=pub, max_markings_to_explore=marks_upper_limit
+        )
+        assert is_bounded is True
+        assert np.max(vertices) <= pub
+        if len(vertices) >= marks_lower_limit:
+            accepted += 1
+
+    assert accepted / total >= 0.95
+
+
+@pytest.mark.parametrize(
+    "marks_lower_limit,min_acceptance",
+    [
+        (10, 0.90),
+        (20, 0.85),
+    ],
+)
+def test_generate_modular_marking_floor_acceptance_and_invariants(marks_lower_limit, min_acceptance):
+    """Verify modular_refinement respects marks_lower_limit with high acceptance and preserves liveness/reversibility."""
+    np.random.seed(42)
+    accepted = 0
+    total = 120
+    pub = 50
+    marks_upper_limit = 200
+
+    for _ in range(total):
+        p = np.random.randint(5, 16)
+        t = np.random.randint(5, 16)
+        mat = generate_modular_petri_net(
+            p,
+            t,
+            marks_lower_limit=marks_lower_limit,
+            marks_upper_limit=marks_upper_limit,
+            place_upper_bound=pub,
+        )
+
+        assert mat.shape == (p, 2 * t + 1)
+        assert mat.dtype == np.int32
+        assert is_connected(mat)
+
+        vertices, edges, _, num_t, is_bounded = ArrGra.generate_reachability_graph(
+            mat, place_upper_limit=pub, max_markings_to_explore=marks_upper_limit, return_unbounded_graph=False
+        )
+        assert num_t == t
+        if is_bounded:
+            assert np.max(vertices) <= pub
+            props = SPN.compute_qualitative_properties(vertices, edges)
+            assert props["is_deadlock_free"] is True
+            assert props["is_reversible"] is True
+            if len(vertices) >= marks_lower_limit:
+                accepted += 1
+
+    assert accepted / total >= min_acceptance

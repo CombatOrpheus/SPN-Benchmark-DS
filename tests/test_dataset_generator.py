@@ -258,3 +258,66 @@ class TestDatasetGenerator(unittest.TestCase):
         self.assertIsNotNone(sample)
         self.assertTrue(sample["is_deadlock_free"])
         self.assertTrue(sample["is_reversible"])
+
+    @patch("spn_datasets.generator.dataset_generator.PeGen")
+    @patch("spn_datasets.generator.dataset_generator.SPN")
+    def test_generate_single_spn_forwards_marking_limits(self, mock_spn, mock_pegen):
+        """Verify DatasetGenerator.generate_single_spn forwards marks_lower_limit, marks_upper_limit, and place_upper_bound."""
+        mock_spn.filter_spn.return_value = ({"petri_net": [[0]]}, True)
+
+        cfg_pinv = dict(self.config)
+        cfg_pinv["generation_method"] = "p_invariant"
+        cfg_pinv["place_upper_bound"] = 25
+        cfg_pinv["marks_lower_limit"] = 12
+        cfg_pinv["marks_upper_limit"] = 150
+        mock_pegen.generate_p_invariant_petri_net.return_value = np.zeros((5, 11), dtype=np.int32)
+        gen_pinv = DatasetGenerator(cfg_pinv)
+        self.assertIsNotNone(gen_pinv.generate_single_spn())
+        args, _ = mock_pegen.generate_p_invariant_petri_net.call_args
+        self.assertEqual(args[2], 25)
+        self.assertEqual(args[3], 150)
+        self.assertEqual(args[4], 12)
+
+        cfg_mod = dict(cfg_pinv)
+        cfg_mod["generation_method"] = "modular_refinement"
+        mock_pegen.generate_modular_petri_net.return_value = np.zeros((5, 11), dtype=np.int32)
+        gen_mod = DatasetGenerator(cfg_mod)
+        self.assertIsNotNone(gen_mod.generate_single_spn())
+        _, kwargs = mock_pegen.generate_modular_petri_net.call_args
+        self.assertEqual(kwargs["marks_lower_limit"], 12)
+        self.assertEqual(kwargs["marks_upper_limit"], 150)
+        self.assertEqual(kwargs["place_upper_bound"], 25)
+
+    def test_high_marking_floor_zero_dropped_samples(self):
+        """Verify both structured methods drop 0 samples at marks_lower_limit=10 and 20."""
+        import SPNGenerate
+
+        for method in ("p_invariant", "modular_refinement"):
+            for min_marks in (10, 20):
+                np.random.seed(42)
+                cfg = {
+                    "minimum_number_of_places": 5,
+                    "maximum_number_of_places": 15,
+                    "minimum_number_of_transitions": 5,
+                    "maximum_number_of_transitions": 15,
+                    "place_upper_bound": 50,
+                    "marks_lower_limit": min_marks,
+                    "marks_upper_limit": 200,
+                    "number_of_samples_to_generate": 30,
+                    "number_of_parallel_jobs": 1,
+                    "generation_method": method,
+                    "enable_pruning": True,
+                    "enable_token_addition": True,
+                    "enable_transformations": False,
+                }
+                gen = DatasetGenerator(cfg)
+                samples = [gen.generate_single_spn() for _ in range(30)]
+                self.assertTrue(all(s is not None for s in samples), f"Dropped sample for {method} at {min_marks}")
+                for s in samples:
+                    self.assertGreaterEqual(len(s["arr_vlist"]), min_marks)
+                    self.assertLessEqual(len(s["arr_vlist"]), 200)
+                    self.assertLessEqual(s["max_tokens"], 50)
+
+                cli_sample = SPNGenerate.generate_single_spn(cfg)
+                self.assertIsNotNone(cli_sample)
+                self.assertGreaterEqual(len(cli_sample["arr_vlist"]), min_marks)

@@ -53,9 +53,16 @@ class DatasetGenerator:
                     trans_num,
                     self.config.get("place_upper_bound", 10),
                     self.config.get("marks_upper_limit", 0),
+                    self.config.get("marks_lower_limit", 0),
                 )
             elif generation_method == "modular_refinement":
-                petri_matrix = PeGen.generate_modular_petri_net(place_num, trans_num)
+                petri_matrix = PeGen.generate_modular_petri_net(
+                    place_num,
+                    trans_num,
+                    marks_lower_limit=self.config.get("marks_lower_limit", 0),
+                    marks_upper_limit=self.config.get("marks_upper_limit", 0),
+                    place_upper_bound=self.config.get("place_upper_bound", 10),
+                )
             else:
                 petri_matrix = PeGen.generate_random_petri_net(place_num, trans_num)
 
