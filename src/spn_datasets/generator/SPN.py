@@ -296,9 +296,8 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
     return marking_density_matrix, avg_tokens_per_place
 
 
-def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
-    """Solves a square system (n <= 512) using dense LU solve with SVD lstsq fallback."""
-    A_dense = A_sq.toarray()
+def _solve_dense_array(A_dense: np.ndarray, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
+    """Solves a dense square system using LU solve, absorbing-state check, and SVD lstsq fallback."""
     try:
         cand = np.linalg.solve(A_dense, b_sq)
         if np.all(np.isfinite(cand)):
@@ -321,6 +320,11 @@ def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tup
         pass
 
     return None, -1
+
+
+def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
+    """Solves a square system (n <= 512) using dense LU solve with SVD lstsq fallback."""
+    return _solve_dense_array(A_sq.toarray(), b_sq, b_norm)
 
 
 def _align_shifted_csr_rows(A_csr: csr_array, b_sq: np.ndarray) -> Tuple[csr_array, np.ndarray, np.ndarray]:
@@ -470,18 +474,17 @@ def _run_sgn_task(
         b_sq[-1] = 1.0
 
         try:
-            cand = np.linalg.solve(A_dense, b_sq)
-            if np.all(np.isfinite(cand)):
-                res = np.linalg.norm(A_dense @ cand - b_sq)
-                if res <= 1e-4 * (np.linalg.norm(b_sq) + 1.0):
-                    cand[cand < 0] = 0
-                    prob_sum = cand.sum()
-                    if prob_sum > 1e-9:
-                        steady_state_probs = cand / prob_sum
-        except np.linalg.LinAlgError:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cand, info = _solve_dense_array(A_dense, b_sq, 1.0)
+            if info == 0 and cand is not None:
+                cand[cand < 0] = 0
+                prob_sum = cand.sum()
+                if prob_sum > 1e-9:
+                    steady_state_probs = cand / prob_sum
+        except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
             pass
-
-    if steady_state_probs is None:
+    else:
         state_matrix, target_vector = compute_state_equation(vertices_np, edges, arc_transitions, transition_rates)
         steady_state_probs = solve_for_steady_state(state_matrix, target_vector)
 

@@ -383,7 +383,7 @@ def test_run_sgn_task_dense_fast_path_duplicate_edges_and_self_loops():
 
 
 def test_run_sgn_task_singular_system_triggers_sparse_fallback():
-    """Singular small systems fall back from dense np.linalg.solve to compute_state_equation + solve_for_steady_state."""
+    """Singular small systems reuse A_dense in place without invoking compute_state_equation and match CSR output."""
     from unittest.mock import patch
     from spn_datasets.generator import SPN
 
@@ -398,7 +398,7 @@ def test_run_sgn_task_singular_system_triggers_sparse_fallback():
 
     with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
         probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
-        assert spy_compute.call_count == 1
+        assert spy_compute.call_count == 0
 
     if probs_csr is None:
         assert success is False
@@ -467,3 +467,86 @@ def test_run_sgn_task_dense_returns_independent_arrays():
     assert ok1 and ok2
     assert np.allclose(probs1, probs1_copy, atol=0.0, rtol=0.0)
     assert not np.allclose(probs1, probs2)
+
+
+def test_run_sgn_task_absorbing_final_state_scratchpad_isolation():
+    """Absorbing final-state shortcut on a singular small system isolates returned probs from scratchpad buffers."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    # State 0 is isolated, state 1 transitions to absorbing state 2.
+    # Columns 0 and 2 are identical ([0, 0, 1]), so A_dense is singular while A_dense @ b_sq == b_sq.
+    vertices = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int32)
+    edges = np.array([[1, 2]], dtype=np.int32)
+    arc_transitions = np.array([0], dtype=np.int32)
+    rates = np.array([2.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+    assert probs_csr is not None
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        probs_abs, _, _, ok_abs = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 0
+
+    assert ok_abs is True
+    assert np.allclose(probs_abs, probs_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(probs_abs, np.array([0.0, 0.0, 1.0]), atol=1e-12, rtol=0.0)
+    assert not np.shares_memory(probs_abs, SPN._spn_scratchpad.dense_b)
+
+    # Run another dense solve on the same thread with a different size to ensure probs_abs is not mutated.
+    probs_abs_copy = probs_abs.copy()
+    v2 = np.array([[1, 0], [0, 1]], dtype=np.int32)
+    e2 = np.array([[0, 1], [1, 0]], dtype=np.int32)
+    t2 = np.array([0, 1], dtype=np.int32)
+    _, _, _, ok2 = SPN._run_sgn_task(v2, e2, t2, np.array([1.0, 4.0], dtype=np.float64))
+    assert ok2 is True
+    assert np.allclose(probs_abs, probs_abs_copy, atol=0.0, rtol=0.0)
+
+
+def test_run_sgn_task_unsolvable_small_system_returns_failure():
+    """Unsolvable small systems (n <= 128) return (None, None, None, False) without calling CSR fallback."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1], dtype=np.int32)
+    nan_rates = np.array([np.nan, 1.0], dtype=np.float64)
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        res_nan = SPN._run_sgn_task(vertices, edges, arc_transitions, nan_rates)
+        assert spy_compute.call_count == 0
+    assert res_nan == (None, None, None, False)
+
+    with (
+        patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute,
+        patch.object(SPN, "_solve_dense_array", return_value=(None, -1)),
+    ):
+        res_fail = SPN._run_sgn_task(vertices, edges, arc_transitions, np.array([1.0, 2.0], dtype=np.float64))
+        assert spy_compute.call_count == 0
+    assert res_fail == (None, None, None, False)
+
+
+def test_run_sgn_task_dense_limit_boundary_routes_to_sparse():
+    """Systems with n == _DENSE_STATE_LIMIT + 1 (129) route to compute_state_equation and solve_for_steady_state."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    n = SPN._DENSE_STATE_LIMIT + 1
+    vertices = np.column_stack([np.arange(n, dtype=np.int32), np.arange(n, 0, -1, dtype=np.int32)])
+    edges = np.column_stack([np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n])
+    arc_transitions = np.zeros(n, dtype=np.int32)
+    rates = np.array([2.0], dtype=np.float64)
+
+    with (
+        patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute,
+        patch.object(SPN, "solve_for_steady_state", wraps=SPN.solve_for_steady_state) as spy_solve,
+    ):
+        probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 1
+        assert spy_solve.call_count == 1
+
+    assert success is True
+    assert probs is not None and density is not None and avg is not None
+    assert np.isclose(probs.sum(), 1.0)
