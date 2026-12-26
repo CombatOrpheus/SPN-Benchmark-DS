@@ -128,8 +128,9 @@ def main():
         # Bolt Optimization: Avoid Joblib overhead for sequential execution
         augmented_lists = [augment_sample(sample, config) for sample in tqdm(input_samples, desc="Augmenting samples")]
     else:
+        worker_config = {**config, "number_of_parallel_jobs": 1}
         augmented_lists = Parallel(n_jobs=parallel_jobs)(
-            delayed(augment_sample)(sample, config) for sample in tqdm(input_samples, desc="Augmenting samples")
+            delayed(augment_sample)(sample, worker_config) for sample in tqdm(input_samples, desc="Augmenting samples")
         )
 
     # Flatten the list of lists
