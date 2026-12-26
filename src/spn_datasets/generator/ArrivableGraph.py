@@ -13,69 +13,109 @@ _scratchpad = threading.local()
 
 
 def _get_scratchpad(max_markings, num_places, num_transitions):
-    """Returns sliced views from a single grow-only thread-local scratchpad."""
+    """Returns buffers from a single grow-only thread-local scratchpad."""
+    sp = _scratchpad
     needed_visited = max_markings * num_places
     max_edges = max_markings * num_transitions
     max_nnz = num_places * num_transitions
-    table_capacity = 1 << int(np.ceil(np.log2(max(16, max_markings * 2))))
+    table_capacity = 1 << (max(16, max_markings * 2) - 1).bit_length()
 
-    if not hasattr(_scratchpad, "visited_buf") or _scratchpad.visited_buf.size < needed_visited:
-        _scratchpad.visited_buf = np.empty(needed_visited, dtype=np.int64)
+    try:
+        if (
+            needed_visited <= sp.cap_visited
+            and max_markings <= sp.cap_markings
+            and max_edges <= sp.cap_edges
+            and num_transitions <= sp.cap_transitions
+            and num_places <= sp.cap_places
+            and max_nnz <= sp.cap_nnz
+            and table_capacity <= sp.cap_table
+        ):
+            return (
+                sp.visited_buf[:needed_visited].reshape(max_markings, num_places),
+                sp.queue,
+                sp.reach_src,
+                sp.reach_dst,
+                sp.edge_indices,
+                sp.enabled_trans,
+                sp.candidate_marking[:num_places],
+                sp.pre_indptr,
+                sp.pre_places,
+                sp.pre_weights,
+                sp.change_indptr,
+                sp.change_places,
+                sp.change_deltas,
+                sp.table_keys,
+                sp.table_values,
+                sp.used_slots,
+                sp.num_used_ptr,
+                np.uint64(table_capacity - 1),
+            )
+    except AttributeError:
+        sp.cap_visited = -1
+        sp.cap_markings = -1
+        sp.cap_edges = -1
+        sp.cap_transitions = -1
+        sp.cap_places = -1
+        sp.cap_nnz = -1
+        sp.cap_table = -1
+        sp.num_used_ptr = np.zeros(1, dtype=np.int64)
 
-    if not hasattr(_scratchpad, "queue") or _scratchpad.queue.size < max_markings:
-        _scratchpad.queue = np.empty(max_markings, dtype=np.int64)
+    if needed_visited > sp.cap_visited:
+        sp.visited_buf = np.empty(needed_visited, dtype=np.int64)
+        sp.cap_visited = needed_visited
 
-    if not hasattr(_scratchpad, "used_slots") or _scratchpad.used_slots.size < max_markings + 1:
-        _scratchpad.used_slots = np.empty(max_markings + 1, dtype=np.int64)
+    if max_markings > sp.cap_markings:
+        sp.queue = np.empty(max_markings, dtype=np.int64)
+        sp.used_slots = np.empty(max_markings + 1, dtype=np.int64)
+        sp.cap_markings = max_markings
 
-    if not hasattr(_scratchpad, "reach_src") or _scratchpad.reach_src.size < max_edges:
-        _scratchpad.reach_src = np.empty(max_edges, dtype=np.int64)
-        _scratchpad.reach_dst = np.empty(max_edges, dtype=np.int64)
-        _scratchpad.edge_indices = np.empty(max_edges, dtype=np.int64)
+    if max_edges > sp.cap_edges:
+        sp.reach_src = np.empty(max_edges, dtype=np.int64)
+        sp.reach_dst = np.empty(max_edges, dtype=np.int64)
+        sp.edge_indices = np.empty(max_edges, dtype=np.int64)
+        sp.cap_edges = max_edges
 
-    if not hasattr(_scratchpad, "enabled_trans") or _scratchpad.enabled_trans.size < num_transitions:
-        _scratchpad.enabled_trans = np.empty(num_transitions, dtype=np.int64)
+    if num_transitions > sp.cap_transitions:
+        sp.enabled_trans = np.empty(num_transitions, dtype=np.int64)
+        sp.pre_indptr = np.empty(num_transitions + 1, dtype=np.int64)
+        sp.change_indptr = np.empty(num_transitions + 1, dtype=np.int64)
+        sp.cap_transitions = num_transitions
 
-    if not hasattr(_scratchpad, "candidate_marking") or _scratchpad.candidate_marking.size < num_places:
-        _scratchpad.candidate_marking = np.empty(num_places, dtype=np.int64)
+    if num_places > sp.cap_places:
+        sp.candidate_marking = np.empty(num_places, dtype=np.int64)
+        sp.cap_places = num_places
 
-    if not hasattr(_scratchpad, "pre_indptr") or _scratchpad.pre_indptr.size < num_transitions + 1:
-        _scratchpad.pre_indptr = np.empty(num_transitions + 1, dtype=np.int64)
-        _scratchpad.change_indptr = np.empty(num_transitions + 1, dtype=np.int64)
+    if max_nnz > sp.cap_nnz:
+        sp.pre_places = np.empty(max_nnz, dtype=np.int64)
+        sp.pre_weights = np.empty(max_nnz, dtype=np.int64)
+        sp.change_places = np.empty(max_nnz, dtype=np.int64)
+        sp.change_deltas = np.empty(max_nnz, dtype=np.int64)
+        sp.cap_nnz = max_nnz
 
-    if not hasattr(_scratchpad, "pre_places") or _scratchpad.pre_places.size < max_nnz:
-        _scratchpad.pre_places = np.empty(max_nnz, dtype=np.int64)
-        _scratchpad.pre_weights = np.empty(max_nnz, dtype=np.int64)
-        _scratchpad.change_places = np.empty(max_nnz, dtype=np.int64)
-        _scratchpad.change_deltas = np.empty(max_nnz, dtype=np.int64)
-
-    if not hasattr(_scratchpad, "table_keys") or _scratchpad.table_keys.size < table_capacity:
-        _scratchpad.table_keys = np.empty(table_capacity, dtype=np.uint64)
-        _scratchpad.table_values = np.full(table_capacity, -1, dtype=np.int64)
-
-    if not hasattr(_scratchpad, "num_used_ptr"):
-        _scratchpad.num_used_ptr = np.zeros(1, dtype=np.int64)
-
-    visited = _scratchpad.visited_buf[:needed_visited].reshape(max_markings, num_places)
+    if table_capacity > sp.cap_table:
+        sp.table_keys = np.empty(table_capacity, dtype=np.uint64)
+        sp.table_values = np.full(table_capacity, -1, dtype=np.int64)
+        sp.cap_table = table_capacity
 
     return (
-        visited,
-        _scratchpad.queue[:max_markings],
-        _scratchpad.reach_src[:max_edges],
-        _scratchpad.reach_dst[:max_edges],
-        _scratchpad.edge_indices[:max_edges],
-        _scratchpad.enabled_trans[:num_transitions],
-        _scratchpad.candidate_marking[:num_places],
-        _scratchpad.pre_indptr[: num_transitions + 1],
-        _scratchpad.pre_places[:max_nnz],
-        _scratchpad.pre_weights[:max_nnz],
-        _scratchpad.change_indptr[: num_transitions + 1],
-        _scratchpad.change_places[:max_nnz],
-        _scratchpad.change_deltas[:max_nnz],
-        _scratchpad.table_keys[:table_capacity],
-        _scratchpad.table_values[:table_capacity],
-        _scratchpad.used_slots[: max_markings + 1],
-        _scratchpad.num_used_ptr,
+        sp.visited_buf[:needed_visited].reshape(max_markings, num_places),
+        sp.queue,
+        sp.reach_src,
+        sp.reach_dst,
+        sp.edge_indices,
+        sp.enabled_trans,
+        sp.candidate_marking[:num_places],
+        sp.pre_indptr,
+        sp.pre_places,
+        sp.pre_weights,
+        sp.change_indptr,
+        sp.change_places,
+        sp.change_deltas,
+        sp.table_keys,
+        sp.table_values,
+        sp.used_slots,
+        sp.num_used_ptr,
+        np.uint64(table_capacity - 1),
     )
 
 
@@ -417,6 +457,7 @@ def generate_reachability_graph(
     place_upper_limit=10,
     max_markings_to_explore=500,
     return_unbounded_graph=True,
+    min_markings=0,
 ):
     """Generates the reachability graph of a Petri net using BFS.
 
@@ -431,6 +472,10 @@ def generate_reachability_graph(
         return_unbounded_graph (bool, optional): If False and the net is unbounded,
             skip copying partial graph arrays and return empty arrays with matching
             shapes and dtypes. Defaults to True.
+        min_markings (int, optional): Minimum number of reachable markings required to
+            materialize output arrays. If fewer markings are reached, skip copying
+            output arrays and return empty arrays while preserving ``is_bounded``.
+            Defaults to 0.
 
     Returns:
         tuple: A tuple containing:
@@ -465,9 +510,8 @@ def generate_reachability_graph(
         scratch_table_values,
         scratch_used_slots,
         scratch_num_used_ptr,
+        table_mask,
     ) = _get_scratchpad(max_markings_to_explore, num_places, num_transitions)
-
-    table_mask = np.uint64(scratch_table_keys.shape[0] - 1)
 
     visited_markings_list, reach_src, reach_dst, edge_transition_indices, is_bounded = _bfs_core(
         initial_marking,
@@ -495,24 +539,23 @@ def generate_reachability_graph(
         table_mask,
     )
 
-    if not is_bounded and not return_unbounded_graph:
+    if (not is_bounded and not return_unbounded_graph) or visited_markings_list.shape[0] < min_markings:
         return (
             np.empty((0, num_places), dtype=np.int64),
             np.empty((0, 2), dtype=np.int64),
             np.empty((0,), dtype=np.int64),
             num_transitions,
-            False,
+            is_bounded,
         )
 
     # Note: visited_markings_list, reach_src, etc. are views of the scratchpad.
     # To prevent issues if these arrays are modified later while the scratchpad is reused,
     # we copy them out.
     visited_markings_list = visited_markings_list.copy()
-    reach_src = reach_src.copy()
-    reach_dst = reach_dst.copy()
+    reachability_edges = np.empty((reach_src.shape[0], 2), dtype=np.int64)
+    reachability_edges[:, 0] = reach_src
+    reachability_edges[:, 1] = reach_dst
     edge_transition_indices = edge_transition_indices.copy()
-
-    reachability_edges = np.column_stack((reach_src, reach_dst))
 
     return (
         visited_markings_list,

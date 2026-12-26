@@ -323,3 +323,76 @@ def test_scratchpad_memory_bounded_across_many_shapes():
     total_bytes = sum(val.nbytes for val in ArrivableGraph._scratchpad.__dict__.values() if isinstance(val, np.ndarray))
     # Single high-water-mark allocation for max_markings=500, num_places=24, num_transitions=24 is < 1 MiB
     assert total_bytes < 1024 * 1024
+
+
+def test_min_markings_early_exit_and_scratchpad_isolation(simple_petri_net):
+    """Verify min_markings below, equal to, and above reachable count, and scratchpad memory isolation."""
+    from spn_datasets.generator import ArrivableGraph
+
+    # simple_petri_net has 2 reachable markings, 1 edge, 1 transition, and is bounded.
+    # Below threshold (min_markings=1 < 2): returns full graph
+    v_below, e_below, t_below, n_below, b_below = generate_reachability_graph(simple_petri_net, min_markings=1)
+    assert b_below is True
+    assert n_below == 1
+    assert v_below.shape == (2, 2)
+    assert e_below.shape == (1, 2)
+    assert t_below.shape == (1,)
+    assert v_below.dtype == np.int64
+    assert e_below.dtype == np.int64
+    assert t_below.dtype == np.int64
+
+    # Returned arrays must never alias thread-local scratchpad buffers
+    sp = ArrivableGraph._scratchpad
+    assert not np.shares_memory(v_below, sp.visited_buf)
+    assert not np.shares_memory(e_below, sp.reach_src)
+    assert not np.shares_memory(e_below, sp.reach_dst)
+    assert not np.shares_memory(t_below, sp.edge_indices)
+
+    # Equal to threshold (min_markings=2 == 2): returns full graph
+    v_eq, e_eq, t_eq, n_eq, b_eq = generate_reachability_graph(simple_petri_net, min_markings=2)
+    assert b_eq is True
+    assert n_eq == 1
+    assert np.array_equal(v_eq, v_below)
+    assert np.array_equal(e_eq, e_below)
+    assert np.array_equal(t_eq, t_below)
+    assert not np.shares_memory(v_eq, sp.visited_buf)
+    assert not np.shares_memory(e_eq, sp.reach_src)
+    assert not np.shares_memory(e_eq, sp.reach_dst)
+    assert not np.shares_memory(t_eq, sp.edge_indices)
+
+    # Above threshold (min_markings=3 > 2): returns empty int64 arrays while preserving is_bounded=True
+    v_above, e_above, t_above, n_above, b_above = generate_reachability_graph(simple_petri_net, min_markings=3)
+    assert b_above is True
+    assert n_above == 1
+    assert v_above.shape == (0, 2)
+    assert e_above.shape == (0, 2)
+    assert t_above.shape == (0,)
+    assert v_above.dtype == np.int64
+    assert e_above.dtype == np.int64
+    assert t_above.dtype == np.int64
+
+
+def test_zero_edge_graph_and_smaller_max_markings_reuse():
+    """Verify edge_count == 0 produces (0, 2) int64 edges and smaller calls reuse larger scratchpad cleanly."""
+    # First call with a larger max_markings_to_explore grows table_keys/table_values
+    pre_big = np.array([[1, 0], [0, 1]], dtype=np.int64)
+    post_big = np.array([[0, 1], [1, 0]], dtype=np.int64)
+    m0_big = np.array([[1], [0]], dtype=np.int64)
+    net_big = np.hstack([pre_big, post_big, m0_big])
+    generate_reachability_graph(net_big, max_markings_to_explore=600)
+
+    # Deadlocked net with 0 edges and smaller max_markings_to_explore
+    pre_dead = np.array([[1], [0]], dtype=np.int64)
+    post_dead = np.array([[0], [1]], dtype=np.int64)
+    m0_dead = np.array([[0], [0]], dtype=np.int64)
+    net_dead = np.hstack([pre_dead, post_dead, m0_dead])
+
+    v, e, t, n, bounded = generate_reachability_graph(net_dead, max_markings_to_explore=20)
+    assert bounded is True
+    assert n == 1
+    assert v.shape == (1, 2)
+    assert e.shape == (0, 2)
+    assert t.shape == (0,)
+    assert v.dtype == np.int64
+    assert e.dtype == np.int64
+    assert t.dtype == np.int64
