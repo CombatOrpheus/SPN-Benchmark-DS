@@ -234,30 +234,69 @@ def generate_petri_net_variations(petri_matrix, config):
     return all_augmented_data
 
 
-def generate_lambda_variations(petri_dict, num_lambda_variations):
+def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=None):
     """Generates variations of lambda values for a given Petri net.
 
     Args:
         petri_dict (dict): A dictionary representing the Petri net.
         num_lambda_variations (int): The number of lambda variations to generate.
+        max_attempts (int, optional): Maximum number of solver attempts before giving up.
+            Defaults to ``num_lambda_variations * 10``.
 
     Returns:
         list: A list of dictionaries, each representing a Petri net with new lambda values.
     """
-    lambda_variations = []
-    petri_net = petri_dict["petri_net"]
-    num_transitions = (len(petri_net[0]) - 1) // 2
+    if num_lambda_variations <= 0:
+        return []
 
-    while len(lambda_variations) < num_lambda_variations:
+    petri_net_matrix = np.asarray(petri_dict["petri_net"])
+    vertices = np.asarray(petri_dict["arr_vlist"])
+    edges = np.asarray(petri_dict["arr_edge"])
+    arc_transitions = np.asarray(petri_dict["arr_tranidx"])
+
+    if not SPN.is_connected(petri_net_matrix) or vertices.size == 0:
+        return []
+
+    num_transitions = (petri_net_matrix.shape[1] - 1) // 2
+
+    vertices_int32 = np.asarray(vertices, dtype=np.int32)
+    edges_int32 = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
+    arc_transitions_int32 = (
+        np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
+    )
+
+    arr_vlist = vertices.astype(int)
+    arr_edge = edges.astype(int) if edges.size > 0 else np.empty((0, 2), dtype=int)
+    arr_tranidx = arc_transitions.astype(int) if arc_transitions.size > 0 else np.empty((0,), dtype=int)
+    qual_props = SPN.compute_qualitative_properties(vertices_int32, edges_int32)
+
+    if max_attempts is None:
+        max_attempts = num_lambda_variations * 10
+
+    lambda_variations = []
+    attempts = 0
+    while len(lambda_variations) < num_lambda_variations and attempts < max_attempts:
+        attempts += 1
         lambda_values = np.random.randint(1, 11, size=num_transitions)
-        results_dict, success = SPN.get_spn_info(
-            petri_net,
-            petri_dict["arr_vlist"],
-            petri_dict["arr_edge"],
-            petri_dict["arr_tranidx"],
+        probs, density, markings, success = SPN.generate_stochastic_net_task_with_rates(
+            vertices_int32,
+            edges_int32,
+            arc_transitions_int32,
             lambda_values,
         )
         if success:
-            lambda_variations.append(results_dict)
+            result = {
+                "petri_net": petri_net_matrix,
+                "arr_vlist": arr_vlist,
+                "arr_edge": arr_edge,
+                "arr_tranidx": arr_tranidx,
+                "spn_labda": lambda_values,
+                "spn_steadypro": probs,
+                "spn_markdens": density,
+                "spn_allmus": markings,
+                "spn_mu": float(markings.sum()),
+            }
+            result.update(qual_props)
+            lambda_variations.append(result)
 
     return lambda_variations

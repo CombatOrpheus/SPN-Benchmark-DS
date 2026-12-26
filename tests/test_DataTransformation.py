@@ -1,6 +1,9 @@
+import json
+import time
 import numpy as np
 import pytest
 from unittest.mock import patch
+from spn_datasets.generator import SPN
 from spn_datasets.generator.DataTransformation import (
     _generate_candidate_matrices,
     _generate_rate_variations,
@@ -59,19 +62,33 @@ def test_generate_petri_net_variations(mock_rate_variations, mock_filter_spn, ba
     assert len(variations) > 0
 
 
-@patch("spn_datasets.generator.SPN.get_spn_info")
-def test_generate_lambda_variations(mock_get_spn_info, base_petri_matrix):
-    """Test the generation of lambda variations."""
-    mock_get_spn_info.return_value = ({}, True)
+@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+def test_generate_lambda_variations(mock_rate_task, base_petri_matrix):
+    """Test the generation of lambda variations via the hoisted solver path."""
+    mock_rate_task.return_value = (
+        np.array([0.5, 0.5]),
+        np.array([[0.5, 0.5], [0.5, 0.5]]),
+        np.array([0.5, 0.5]),
+        True,
+    )
     petri_dict = {
         "petri_net": base_petri_matrix,
-        "arr_vlist": [],
-        "arr_edge": [],
-        "arr_tranidx": [],
+        "arr_vlist": [[1, 0], [0, 1]],
+        "arr_edge": [[0, 1], [1, 0]],
+        "arr_tranidx": [0, 1],
     }
     variations = generate_lambda_variations(petri_dict, 5)
     assert len(variations) == 5
-    assert mock_get_spn_info.call_count == 5
+    assert mock_rate_task.call_count == 5
+    for var in variations:
+        assert np.issubdtype(var["spn_labda"].dtype, np.integer)
+        assert var["arr_vlist"].dtype == int
+        assert var["arr_edge"].dtype == int
+        assert var["arr_tranidx"].dtype == int
+        assert var["is_deadlock_free"] is True
+        assert var["is_reversible"] is True
+        assert var["is_safe"] is True
+        assert var["max_tokens"] == 1
 
 
 def _make_fake_filter_result(matrix):
@@ -372,3 +389,213 @@ def test_legacy_augment_single_spn_inside_loky_worker_avoids_nested_parallel(bas
         assert is_worker is True
         assert inner_parallel_calls == 0
         assert num_variations == 10
+
+
+def _make_json_loaded_spn_dict(num_places=4, total_tokens=4):
+    """Builds a connected, bounded ring SPN and round-trips it through JSON lists."""
+    num_transitions = num_places
+    petri_net = np.zeros((num_places, 2 * num_transitions + 1), dtype=int)
+    for i in range(num_places):
+        petri_net[i, i] = 1
+        petri_net[(i + 1) % num_places, num_transitions + i] = 1
+    petri_net[0, -1] = total_tokens
+
+    res, success = SPN.filter_spn(petri_net, place_upper_bound=total_tokens, marks_lower_limit=2, marks_upper_limit=500)
+    assert success is True
+
+    raw_json_str = json.dumps(
+        {
+            "petri_net": res["petri_net"].tolist(),
+            "arr_vlist": res["arr_vlist"].tolist(),
+            "arr_edge": res["arr_edge"].tolist(),
+            "arr_tranidx": res["arr_tranidx"].tolist(),
+        }
+    )
+    return json.loads(raw_json_str)
+
+
+def _baseline_generate_lambda_variations(petri_dict, num_lambda_variations):
+    """Reference implementation calling SPN.get_spn_info on every firing-rate draw."""
+    lambda_variations = []
+    petri_net = petri_dict["petri_net"]
+    num_transitions = (len(petri_net[0]) - 1) // 2
+
+    while len(lambda_variations) < num_lambda_variations:
+        lambda_values = np.random.randint(1, 11, size=num_transitions)
+        results_dict, success = SPN.get_spn_info(
+            petri_net,
+            petri_dict["arr_vlist"],
+            petri_dict["arr_edge"],
+            petri_dict["arr_tranidx"],
+            lambda_values,
+        )
+        if success:
+            lambda_variations.append(results_dict)
+
+    return lambda_variations
+
+
+def _assert_variations_equal(actual_list, expected_list):
+    assert len(actual_list) == len(expected_list)
+    for actual, expected in zip(actual_list, expected_list):
+        assert set(actual.keys()) == set(expected.keys())
+        for key in expected:
+            exp_val = expected[key]
+            act_val = actual[key]
+            if isinstance(exp_val, np.ndarray):
+                assert isinstance(act_val, np.ndarray)
+                assert act_val.shape == exp_val.shape, f"Shape mismatch for {key}"
+                assert act_val.dtype == exp_val.dtype, f"Dtype mismatch for {key}"
+                np.testing.assert_array_equal(act_val, exp_val)
+            else:
+                assert type(act_val) is type(exp_val), f"Type mismatch for {key}"
+                assert act_val == exp_val, f"Value mismatch for {key}"
+
+
+def test_generate_lambda_variations_equivalence_with_get_spn_info():
+    """Hoisted generate_lambda_variations matches SPN.get_spn_info output identically under the same seed."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=4, total_tokens=3)
+
+    np.random.seed(42)
+    expected = _baseline_generate_lambda_variations(petri_dict, 10)
+
+    np.random.seed(42)
+    actual = generate_lambda_variations(petri_dict, 10)
+
+    _assert_variations_equal(actual, expected)
+
+
+def test_generate_lambda_variations_hoists_invariants_single_call():
+    """SPN.is_connected and SPN.compute_qualitative_properties run once across all lambda variations."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=3, total_tokens=2)
+
+    with (
+        patch("spn_datasets.generator.SPN.is_connected", wraps=SPN.is_connected) as spy_connected,
+        patch(
+            "spn_datasets.generator.SPN.compute_qualitative_properties",
+            wraps=SPN.compute_qualitative_properties,
+        ) as spy_qual,
+        patch(
+            "spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates",
+            wraps=SPN.generate_stochastic_net_task_with_rates,
+        ) as spy_solver,
+        patch("spn_datasets.generator.SPN.get_spn_info", wraps=SPN.get_spn_info) as spy_get_info,
+    ):
+        np.random.seed(7)
+        variations = generate_lambda_variations(petri_dict, 10)
+
+    assert len(variations) == 10
+    assert spy_connected.call_count == 1
+    assert spy_qual.call_count == 1
+    assert spy_solver.call_count == 10
+    assert spy_get_info.call_count == 0
+
+
+@pytest.mark.parametrize("num_variations", [0, -1, -5])
+def test_generate_lambda_variations_non_positive_count(base_petri_matrix, num_variations):
+    """Non-positive num_lambda_variations returns [] immediately without validating or solving."""
+    petri_dict = {
+        "petri_net": base_petri_matrix,
+        "arr_vlist": [[1, 0], [0, 1]],
+        "arr_edge": [[0, 1], [1, 0]],
+        "arr_tranidx": [0, 1],
+    }
+    with (
+        patch("spn_datasets.generator.SPN.is_connected", wraps=SPN.is_connected) as spy_connected,
+        patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates") as mock_solver,
+    ):
+        result = generate_lambda_variations(petri_dict, num_variations)
+
+    assert result == []
+    assert spy_connected.call_count == 0
+    assert mock_solver.call_count == 0
+
+
+def test_generate_lambda_variations_disconnected_and_empty_inputs(base_petri_matrix):
+    """Disconnected nets and empty arr_vlist return [] without hanging or invoking the solver."""
+    disconnected_dict = {
+        "petri_net": [[1, 0, 0, 0, 1], [0, 0, 0, 0, 0]],
+        "arr_vlist": [[1, 0], [0, 1]],
+        "arr_edge": [[0, 1]],
+        "arr_tranidx": [0],
+    }
+    empty_vertices_dict = {
+        "petri_net": base_petri_matrix,
+        "arr_vlist": [],
+        "arr_edge": [],
+        "arr_tranidx": [],
+    }
+    with patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates") as mock_solver:
+        assert generate_lambda_variations(disconnected_dict, 5) == []
+        assert generate_lambda_variations(empty_vertices_dict, 5) == []
+        assert mock_solver.call_count == 0
+
+
+@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_rate_task, base_petri_matrix):
+    """Empty arr_edge and arr_tranidx preserve (0, 2) and (0,) int array shapes matching _create_spn_result_dict."""
+    mock_rate_task.return_value = (
+        np.array([1.0]),
+        np.array([[1.0, 0.0], [0.0, 1.0]]),
+        np.array([1.0, 0.0]),
+        True,
+    )
+    petri_dict = {
+        "petri_net": base_petri_matrix.tolist(),
+        "arr_vlist": [[1, 0]],
+        "arr_edge": [],
+        "arr_tranidx": [],
+    }
+    variations = generate_lambda_variations(petri_dict, 2)
+    assert len(variations) == 2
+    for var in variations:
+        assert var["arr_edge"].shape == (0, 2)
+        assert var["arr_edge"].dtype == int
+        assert var["arr_tranidx"].shape == (0,)
+        assert var["arr_tranidx"].dtype == int
+
+
+@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+def test_generate_lambda_variations_retry_cap_prevents_infinite_loop(mock_rate_task, base_petri_matrix):
+    """An unsolvable net terminates cleanly at the retry attempt cap instead of looping forever."""
+    mock_rate_task.return_value = (None, None, None, False)
+    petri_dict = {
+        "petri_net": base_petri_matrix.tolist(),
+        "arr_vlist": [[1, 0], [0, 1]],
+        "arr_edge": [[0, 1], [1, 0]],
+        "arr_tranidx": [0, 1],
+    }
+
+    result = generate_lambda_variations(petri_dict, 5)
+    assert result == []
+    assert mock_rate_task.call_count == 50
+
+    mock_rate_task.reset_mock()
+    result_custom_cap = generate_lambda_variations(petri_dict, 5, max_attempts=7)
+    assert result_custom_cap == []
+    assert mock_rate_task.call_count == 7
+
+
+def test_generate_lambda_variations_benchmark_json_loaded_spn():
+    """Hoisted generate_lambda_variations is faster than per-draw SPN.get_spn_info on JSON-loaded SPNs."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=5, total_tokens=5)
+    num_variations = 25
+
+    # Warm up Numba JIT paths before timing
+    np.random.seed(100)
+    _baseline_generate_lambda_variations(petri_dict, 2)
+    np.random.seed(100)
+    generate_lambda_variations(petri_dict, 2)
+
+    t0 = time.perf_counter()
+    np.random.seed(123)
+    expected = _baseline_generate_lambda_variations(petri_dict, num_variations)
+    baseline_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    np.random.seed(123)
+    actual = generate_lambda_variations(petri_dict, num_variations)
+    hoisted_elapsed = time.perf_counter() - t1
+
+    _assert_variations_equal(actual, expected)
+    assert hoisted_elapsed < baseline_elapsed
