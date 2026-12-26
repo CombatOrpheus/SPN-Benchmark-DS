@@ -550,3 +550,135 @@ def test_run_sgn_task_dense_limit_boundary_routes_to_sparse():
     assert success is True
     assert probs is not None and density is not None and avg is not None
     assert np.isclose(probs.sum(), 1.0)
+
+
+@pytest.mark.parametrize("k_tokens", [16, 22, 34])
+def test_solve_for_steady_state_numba_matches_scipy_bicgstab(k_tokens):
+    """Numba CSR Jacobi-BiCGSTAB matches baseline scipy.sparse.linalg.bicgstab within 1e-12 L1 on real ergodic SPNs."""
+    from scipy.sparse.linalg import bicgstab, LinearOperator
+    from spn_datasets.generator.ArrivableGraph import generate_reachability_graph
+    from spn_datasets.generator.SPN import _align_shifted_csr_rows
+
+    # Real 3-place, 6-transition P-invariant SPN with k_tokens -> n = (k+1)(k+2)/2 states (153, 276, 630)
+    pre = np.array([[1, 0, 0, 1, 0, 0], [0, 1, 0, 0, 1, 0], [0, 0, 1, 0, 0, 1]], dtype=np.int32)
+    post = np.array([[0, 1, 0, 0, 0, 1], [0, 0, 1, 1, 0, 0], [1, 0, 0, 0, 1, 0]], dtype=np.int32)
+    m0 = np.array([[k_tokens // 2], [k_tokens - k_tokens // 2], [0]], dtype=np.int32)
+    petri_net = np.hstack([pre, post, m0])
+
+    vertices, edges, arc_transitions, _, bounded = generate_reachability_graph(
+        petri_net, place_upper_limit=k_tokens + 1, max_markings_to_explore=1000, return_unbounded_graph=False
+    )
+    assert bounded is True
+    n = len(vertices)
+    assert n > 128
+
+    lambda_values = np.array([1.2, 4.7, 2.3, 6.1, 1.9, 3.8], dtype=np.float64)
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+    probs_numba = solve_for_steady_state(A_sq, b_sq)
+    assert probs_numba is not None
+
+    # Baseline SciPy bicgstab with Python lambda LinearOperator
+    A_work, b_work, diag = _align_shifted_csr_rows(A_sq, b_sq)
+    inv_diag = np.ones(n, dtype=np.float64)
+    nz_mask = np.abs(diag) > 1e-12
+    inv_diag[nz_mask] = 1.0 / diag[nz_mask]
+    M = LinearOperator((n, n), matvec=lambda v: inv_diag * v, dtype=np.float64)
+    cand, info = bicgstab(A_work, b_work, rtol=1e-5, atol=1e-5, maxiter=min(200, n), M=M)
+    assert info == 0
+    cand = cand.ravel()
+    cand[cand < 0] = 0
+    probs_scipy = cand / cand.sum()
+
+    l1_diff = float(np.sum(np.abs(probs_numba - probs_scipy)))
+    assert l1_diff < 1e-12
+
+
+def test_solve_for_steady_state_sparse_returns_independent_arrays():
+    """Consecutive n > 128 solves in the same thread must not alias or mutate earlier returned arrays."""
+    n = 160
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    edges = np.vstack((np.column_stack((idx, (idx + 1) % n)), np.column_stack(((idx + 1) % n, idx))))
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+
+    A1, b1 = compute_state_equation(vertices, edges, arc_transitions, np.array([2.0, 1.0]))
+    # Asymmetric transition rates on edge 0 -> 1 to produce distinct steady-state distributions
+    arc_transitions_asym = arc_transitions.copy()
+    arc_transitions_asym[0] = 2
+    A2, b2 = compute_state_equation(vertices, edges, arc_transitions_asym, np.array([1.0, 5.0, 9.0]))
+
+    probs1 = solve_for_steady_state(A1, b1)
+    assert probs1 is not None
+    probs1_snapshot = probs1.copy()
+
+    probs2 = solve_for_steady_state(A2, b2)
+    assert probs2 is not None
+    assert not np.shares_memory(probs1, probs2)
+    assert np.array_equal(probs1, probs1_snapshot)
+    assert not np.allclose(probs1, probs2)
+
+
+def test_bicgstab_csr_jacobi_numba_breakdown_returns_nonzero():
+    """The Numba BiCGSTAB kernel reports non-zero breakdown status on zero/singular matrices without crashing."""
+    from scipy.sparse import csr_array
+    from spn_datasets.generator.SPN import _bicgstab_csr_jacobi_numba, _get_bicgstab_scratchpad
+
+    n = 140
+    zero_mat = csr_array((n, n), dtype=np.float64)
+    b = np.ones(n, dtype=np.float64)
+    diag = zero_mat.diagonal()
+    bufs = _get_bicgstab_scratchpad(n)
+
+    info = _bicgstab_csr_jacobi_numba(
+        n,
+        zero_mat.data,
+        zero_mat.indices,
+        zero_mat.indptr,
+        diag,
+        b,
+        1e-5,
+        1e-5,
+        min(200, n),
+        *bufs,
+    )
+    assert info != 0
+    assert solve_for_steady_state(zero_mat, b) is None
+
+
+@pytest.mark.parametrize("prefer", ["threads", "processes"])
+def test_solve_for_steady_state_sparse_concurrent_joblib(prefer):
+    """Concurrent joblib workers produce deterministic, independent probability vectors without scratchpad races."""
+    from joblib import Parallel, delayed
+
+    n = 180
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    edges = np.vstack(
+        (
+            np.column_stack((idx, (idx + 1) % n)),
+            np.column_stack(((idx + 1) % n, idx)),
+            np.column_stack((idx, (idx + 5) % n)),
+        )
+    )
+    rng = np.random.default_rng(2026)
+    arc_transitions = rng.integers(0, 4, size=len(edges), dtype=np.int32)
+
+    systems = []
+    expected = []
+    for k in range(12):
+        rates = np.array([1.0 + k * 0.3, 2.0 + (k % 3), 3.5, 0.8 + k * 0.1], dtype=np.float64)
+        A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, rates)
+        systems.append((A_sq, b_sq))
+        ref = solve_for_steady_state(A_sq, b_sq)
+        assert ref is not None
+        expected.append(ref)
+
+    results = Parallel(n_jobs=4, prefer=prefer)(delayed(solve_for_steady_state)(A, b) for A, b in systems)
+
+    assert len(results) == len(expected)
+    for res, ref in zip(results, expected):
+        assert res is not None
+        assert np.allclose(res, ref, atol=1e-12, rtol=0.0)
+    for i in range(len(results)):
+        for j in range(i + 1, len(results)):
+            assert not np.shares_memory(results[i], results[j])

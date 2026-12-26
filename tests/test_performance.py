@@ -7,7 +7,12 @@ from spn_datasets.generator.PetriGenerate import (
     delete_excess_edges,
 )
 from spn_datasets.generator.ArrivableGraph import generate_reachability_graph, get_enabled_transitions
-from spn_datasets.generator.SPN import solve_for_steady_state, is_connected, compute_qualitative_properties
+from spn_datasets.generator.SPN import (
+    compute_state_equation,
+    solve_for_steady_state,
+    is_connected,
+    compute_qualitative_properties,
+)
 from spn_datasets.generator.DataTransformation import generate_petri_net_variations
 import numpy as np
 from scipy.sparse import csc_array
@@ -50,6 +55,33 @@ def test_benchmark_solve_for_steady_state(benchmark):
     A_sq = csr_array(np.random.rand(100, 100))
     b_sq = np.zeros(100)
     b_sq[-1] = 1.0
+
+    def f():
+        solve_for_steady_state(A_sq, b_sq)
+
+    benchmark(f)
+
+
+def test_benchmark_solve_for_steady_state_sparse_large(benchmark):
+    """Benchmark solving for steady-state probabilities on a sparse n > 128 SPN system (Numba CSR BiCGSTAB path)."""
+    k_tokens = 22  # 276 states
+    pre = np.array([[1, 0, 0, 1, 0, 0], [0, 1, 0, 0, 1, 0], [0, 0, 1, 0, 0, 1]], dtype=np.int32)
+    post = np.array([[0, 1, 0, 0, 0, 1], [0, 0, 1, 1, 0, 0], [1, 0, 0, 0, 1, 0]], dtype=np.int32)
+    m0 = np.array([[k_tokens // 2], [k_tokens - k_tokens // 2], [0]], dtype=np.int32)
+    petri_net = np.hstack([pre, post, m0])
+
+    vertices, edges, arc_transitions, _, bounded = generate_reachability_graph(
+        petri_net, place_upper_limit=k_tokens + 1, max_markings_to_explore=1000, return_unbounded_graph=False
+    )
+    assert bounded is True
+    assert len(vertices) > 128
+
+    lambda_values = np.array([1.2, 4.7, 2.3, 6.1, 1.9, 3.8], dtype=np.float64)
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+
+    # Warm up Numba JIT compilation before timing
+    probs = solve_for_steady_state(A_sq, b_sq)
+    assert probs is not None
 
     def f():
         solve_for_steady_state(A_sq, b_sq)
