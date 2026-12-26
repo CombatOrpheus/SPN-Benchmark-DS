@@ -249,6 +249,43 @@ def sample_json_files_from_directory(num_samples, directory_path):
     return sampled_data
 
 
+def sample_from_jsonl_file(num_samples, file_path):
+    """Samples up to num_samples valid records from a JSONL file using single-pass reservoir sampling.
+
+    Only records with -100 <= spn_mu <= 100 are eligible for sampling.
+
+    Args:
+        num_samples (int): Maximum number of records to sample.
+        file_path (str or Path): Path to the JSONL file (one JSON object per line, no header).
+
+    Returns:
+        list: A list of up to num_samples sampled record dictionaries.
+    """
+    file_path = Path(file_path)
+    if num_samples <= 0 or not file_path.exists():
+        return []
+
+    reservoir = []
+    valid_count = 0
+
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            data = json.loads(line)
+            if -100 <= data["spn_mu"] <= 100:
+                valid_count += 1
+                if len(reservoir) < num_samples:
+                    reservoir.append(data)
+                else:
+                    idx = np.random.randint(0, valid_count)
+                    if idx < num_samples:
+                        reservoir[idx] = data
+
+    return reservoir
+
+
 def create_data_dictionary(all_data):
     """Creates a dictionary from a list of data.
 
