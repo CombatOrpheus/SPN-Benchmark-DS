@@ -45,6 +45,7 @@ class SPNDataReader:
         self._data_datasets = None
         self._ptrs = None
         self._shapes = None
+        self._shape_tuples = None
         self._scalar_datasets = None
 
     @staticmethod
@@ -65,13 +66,15 @@ class SPNDataReader:
     def _inspect_packed_file(hf):
         """
         Classifies packed array fields and scalar fields once, caches h5py.Dataset
-        handles, and preloads _ptr and _shapes index arrays into memory.
+        handles, and preloads _ptr, _shapes (with cached shape tuples), and 1D
+        scalar columns into memory.
         """
         length = 0
         packed_keys = set()
         data_datasets = {}
         ptrs = {}
         shapes = {}
+        shape_tuples = {}
         scalar_datasets = {}
 
         all_keys = list(hf.keys())
@@ -85,7 +88,9 @@ class SPNDataReader:
                 ptr_arr = hf[key][:]
                 ptrs[base] = ptr_arr
                 data_datasets[base] = hf[f"{base}_data"]
-                shapes[base] = hf[f"{base}_shapes"][:]
+                shape_arr = hf[f"{base}_shapes"][:]
+                shapes[base] = shape_arr
+                shape_tuples[base] = [tuple(int(x) for x in row) for row in shape_arr]
                 length = len(ptr_arr) - 1
 
         for key in all_keys:
@@ -98,9 +103,9 @@ class SPNDataReader:
                 if length == 0:
                     length = ds.shape[0]
                 packed_keys.add(key)
-                scalar_datasets[key] = ds
+                scalar_datasets[key] = ds[:] if ds.ndim == 1 else ds
 
-        return length, packed_keys, data_datasets, ptrs, shapes, scalar_datasets
+        return length, packed_keys, data_datasets, ptrs, shapes, shape_tuples, scalar_datasets
 
     def _clear_cache(self):
         self._file = None
@@ -111,6 +116,7 @@ class SPNDataReader:
         self._data_datasets = None
         self._ptrs = None
         self._shapes = None
+        self._shape_tuples = None
         self._scalar_datasets = None
 
     def __enter__(self):
@@ -130,6 +136,7 @@ class SPNDataReader:
                     self._data_datasets,
                     self._ptrs,
                     self._shapes,
+                    self._shape_tuples,
                     self._scalar_datasets,
                 ) = self._inspect_packed_file(self._file)
         except Exception:
@@ -195,7 +202,7 @@ class SPNDataReader:
             ptr = self._ptrs[key]
             start = int(ptr[index])
             end = int(ptr[index + 1])
-            shape = tuple(self._shapes[key][index])
+            shape = self._shape_tuples[key][index]
             sample[key] = data_ds[start:end].reshape(shape)
 
         for key, ds in self._scalar_datasets.items():
@@ -237,10 +244,10 @@ class SPNDataReader:
                     sample[key] = _decode_scalar(ds[index])
         return sample
 
-    def _iter_packed(self, length, data_datasets, ptrs, shapes, scalar_datasets):
+    def _iter_packed(self, length, data_datasets, ptrs, shape_tuples, scalar_datasets):
         """Yields packed samples by prefetching contiguous batches per column."""
         batch_size = self.batch_size
-        array_items = [(key, data_ds, ptrs[key], shapes[key]) for key, data_ds in data_datasets.items()]
+        array_items = [(key, data_ds, ptrs[key], shape_tuples[key]) for key, data_ds in data_datasets.items()]
         scalar_items = list(scalar_datasets.items())
 
         for batch_start in range(0, length, batch_size):
@@ -248,21 +255,21 @@ class SPNDataReader:
 
             # Prefetch one contiguous slice per array field for the entire batch
             batch_arrays = []
-            for key, data_ds, ptr, shape_arr in array_items:
+            for key, data_ds, ptr, key_shape_tuples in array_items:
                 elem_start = int(ptr[batch_start])
                 elem_end = int(ptr[batch_end])
                 batch_data = data_ds[elem_start:elem_end]
-                batch_arrays.append((key, batch_data, ptr, shape_arr, elem_start))
+                batch_arrays.append((key, batch_data, ptr, key_shape_tuples, elem_start))
 
             # Prefetch one contiguous slice per scalar field for the entire batch
             batch_scalars = [(key, ds[batch_start:batch_end]) for key, ds in scalar_items]
 
             for offset, i in enumerate(range(batch_start, batch_end)):
                 sample = {}
-                for key, batch_data, ptr, shape_arr, elem_start in batch_arrays:
+                for key, batch_data, ptr, key_shape_tuples, elem_start in batch_arrays:
                     local_start = int(ptr[i]) - elem_start
                     local_end = int(ptr[i + 1]) - elem_start
-                    sample[key] = batch_data[local_start:local_end].reshape(tuple(shape_arr[i]))
+                    sample[key] = batch_data[local_start:local_end].reshape(key_shape_tuples[i])
                 for key, scalar_slice in batch_scalars:
                     sample[key] = _decode_scalar(scalar_slice[offset])
                 yield sample
@@ -277,7 +284,7 @@ class SPNDataReader:
                     self._length,
                     self._data_datasets,
                     self._ptrs,
-                    self._shapes,
+                    self._shape_tuples,
                     self._scalar_datasets,
                 )
             else:
@@ -294,5 +301,5 @@ class SPNDataReader:
                     sample_group = samples_group[sample_name]
                     yield {key: value[()] for key, value in sample_group.items()}
             else:
-                length, _, data_datasets, ptrs, shapes, scalar_datasets = self._inspect_packed_file(hf)
-                yield from self._iter_packed(length, data_datasets, ptrs, shapes, scalar_datasets)
+                length, _, data_datasets, ptrs, _, shape_tuples, scalar_datasets = self._inspect_packed_file(hf)
+                yield from self._iter_packed(length, data_datasets, ptrs, shape_tuples, scalar_datasets)
