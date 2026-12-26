@@ -6,6 +6,8 @@ and the configuration used to generate it. The final output is an HTML file.
 """
 
 import argparse
+import html
+import re
 from pathlib import Path
 import json
 import base64
@@ -183,11 +185,137 @@ def main():
     print(f"Successfully generated report at: {args.output}")
 
 
+def _format_stat_value(value):
+    """Formats a numeric statistic cleanly for human and screen-reader output."""
+    if value is None or not np.isfinite(value):
+        return "N/A"
+    numeric = float(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f"{numeric:.2f}"
+
+
+def _compute_histogram_metadata(stats_df, column, title, metric_label):
+    """Computes accessible text alternatives and summary table rows for a histogram."""
+    series = stats_df[column].dropna()
+    count = int(len(series))
+
+    if count == 0:
+        return {
+            "title": title,
+            "alt": f"Histogram showing {metric_label} across 0 samples; see the summary below.",
+            "description": f"No {metric_label} data available.",
+            "table_rows": [("Count", "0")],
+        }
+
+    min_val = _format_stat_value(series.min())
+    q25_val = _format_stat_value(series.quantile(0.25))
+    median_val = _format_stat_value(series.median())
+    mean_val = _format_stat_value(series.mean())
+    q75_val = _format_stat_value(series.quantile(0.75))
+    max_val = _format_stat_value(series.max())
+
+    sample_word = "sample" if count == 1 else "samples"
+    alt = (
+        f"Histogram of {metric_label} across {count} {sample_word}, "
+        f"ranging from {min_val} to {max_val} with a median of {median_val}. "
+        f"Full summary follows."
+    )
+    description = (
+        f"Across {count} {sample_word}, {metric_label} range from {min_val} to {max_val} "
+        f"(median {median_val}, mean {mean_val}, interquartile range {q25_val} to {q75_val})."
+    )
+    table_rows = [
+        ("Count", str(count)),
+        ("Minimum", min_val),
+        ("25th Percentile", q25_val),
+        ("Median", median_val),
+        ("Mean", mean_val),
+        ("75th Percentile", q75_val),
+        ("Maximum", max_val),
+    ]
+
+    return {
+        "title": title,
+        "alt": alt,
+        "description": description,
+        "table_rows": table_rows,
+    }
+
+
+def _compute_scatter_metadata(stats_df):
+    """Computes accessible text alternatives and summary table rows for places vs. transitions."""
+    title = "Places vs. Transitions"
+    valid_df = stats_df[["places", "transitions", "states"]].dropna()
+    count = int(len(valid_df))
+
+    if count == 0:
+        return {
+            "title": title,
+            "alt": "Scatter plot of places versus transitions across 0 samples; see the summary below.",
+            "description": "No sample data available for places versus transitions.",
+            "table_rows": [("Count", "0")],
+        }
+
+    places_min = _format_stat_value(valid_df["places"].min())
+    places_max = _format_stat_value(valid_df["places"].max())
+    transitions_min = _format_stat_value(valid_df["transitions"].min())
+    transitions_max = _format_stat_value(valid_df["transitions"].max())
+    states_min = _format_stat_value(valid_df["states"].min())
+    states_max = _format_stat_value(valid_df["states"].max())
+
+    if count < 2 or valid_df["places"].nunique() <= 1 or valid_df["transitions"].nunique() <= 1:
+        corr_str = "N/A"
+    else:
+        corr_val = valid_df["places"].corr(valid_df["transitions"])
+        corr_str = f"{corr_val:.2f}" if np.isfinite(corr_val) else "N/A"
+
+    sample_word = "sample" if count == 1 else "samples"
+    alt = (
+        f"Scatter plot of places ({places_min} to {places_max}) versus transitions "
+        f"({transitions_min} to {transitions_max}) colored by states ({states_min} to {states_max}) "
+        f"across {count} {sample_word}, Pearson r = {corr_str}. Full summary follows."
+    )
+    description = (
+        f"Across {count} {sample_word}, places range from {places_min} to {places_max}, "
+        f"transitions range from {transitions_min} to {transitions_max}, "
+        f"states range from {states_min} to {states_max}, "
+        f"and the places-transitions Pearson correlation is {corr_str}."
+    )
+    table_rows = [
+        ("Count", str(count)),
+        ("Places Range", f"{places_min} to {places_max}"),
+        ("Transitions Range", f"{transitions_min} to {transitions_max}"),
+        ("States Range", f"{states_min} to {states_max}"),
+        ("Places-Transitions Correlation (Pearson r)", corr_str),
+    ]
+
+    return {
+        "title": title,
+        "alt": alt,
+        "description": description,
+        "table_rows": table_rows,
+    }
+
+
+def _build_chart_metadata(stats_df):
+    """Builds accessibility metadata dictionaries for all standard report charts."""
+    return {
+        "places_dist": _compute_histogram_metadata(stats_df, "places", "Distribution of Places", "places"),
+        "transitions_dist": _compute_histogram_metadata(
+            stats_df, "transitions", "Distribution of Transitions", "transitions"
+        ),
+        "states_dist": _compute_histogram_metadata(stats_df, "states", "Distribution of States", "states"),
+        "places_vs_transitions": _compute_scatter_metadata(stats_df),
+    }
+
+
 def generate_plots(stats_df):
-    """Generates plots from the statistics DataFrame."""
+    """Generates plots and accessibility metadata from the statistics DataFrame."""
     import matplotlib.pyplot as plt
     import seaborn as sns
 
+    metadata = _build_chart_metadata(stats_df)
     plots = {}
     sns.set_theme(style="whitegrid")
 
@@ -195,19 +323,19 @@ def generate_plots(stats_df):
     plt.figure(figsize=(10, 6))
     sns.histplot(data=stats_df, x="places", kde=True)
     plt.title("Distribution of Places")
-    plots["places_dist"] = _plot_to_base64(plt)
+    plots["places_dist"] = {**metadata["places_dist"], "image": _plot_to_base64(plt)}
 
     # Plot 2: Distribution of Transitions
     plt.figure(figsize=(10, 6))
     sns.histplot(data=stats_df, x="transitions", kde=True)
     plt.title("Distribution of Transitions")
-    plots["transitions_dist"] = _plot_to_base64(plt)
+    plots["transitions_dist"] = {**metadata["transitions_dist"], "image": _plot_to_base64(plt)}
 
     # Plot 3: Distribution of States
     plt.figure(figsize=(10, 6))
     sns.histplot(data=stats_df, x="states", kde=True)
     plt.title("Distribution of States")
-    plots["states_dist"] = _plot_to_base64(plt)
+    plots["states_dist"] = {**metadata["states_dist"], "image": _plot_to_base64(plt)}
 
     # Plot 4: Places vs. Transitions
     plt.figure(figsize=(10, 8))
@@ -215,7 +343,7 @@ def generate_plots(stats_df):
         data=stats_df, x="places", y="transitions", hue="states", size="states", sizes=(20, 200), palette="viridis"
     )
     plt.title("Places vs. Transitions (colored by number of states)")
-    plots["places_vs_transitions"] = _plot_to_base64(plt)
+    plots["places_vs_transitions"] = {**metadata["places_vs_transitions"], "image": _plot_to_base64(plt)}
 
     print(f"Generated {len(plots)} plots.")
     return plots
@@ -244,17 +372,90 @@ def create_config_table(config):
     return html_table
 
 
+def _sanitize_html_id(raw_key, used_ids):
+    """Builds a unique, valid HTML id for a chart description element."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(raw_key)).strip("-")
+    base_id = f"chart-desc-{slug or 'chart'}"
+    candidate = base_id
+    suffix = 2
+    while candidate in used_ids:
+        candidate = f"{base_id}-{suffix}"
+        suffix += 1
+    used_ids.add(candidate)
+    return candidate
+
+
+def _normalize_plot_entry(plot_key, plot_entry):
+    """Normalizes structured chart metadata dicts and legacy base64 string values."""
+    fallback_title = str(plot_key).replace("_", " ").strip().title() or "Chart"
+    if isinstance(plot_entry, dict):
+        title = plot_entry.get("title") or fallback_title
+        image = plot_entry.get("image", "")
+        alt = plot_entry.get("alt") or f"{title} chart"
+        description = plot_entry.get("description") or f"Statistical chart for {title}."
+        table_rows = plot_entry.get("table_rows") or []
+    else:
+        title = fallback_title
+        image = str(plot_entry)
+        alt = f"{fallback_title} chart"
+        description = f"Statistical chart for {fallback_title}."
+        table_rows = []
+    return {
+        "title": title,
+        "image": image,
+        "alt": alt,
+        "description": description,
+        "table_rows": table_rows,
+    }
+
+
 def generate_html_report(plots, config_table_html, output_path):
     """Generates a self-contained HTML report from the plots and config table."""
 
     plots_html = ""
-    for title, base64_img in plots.items():
+    used_ids = set()
+    for plot_key, plot_entry in plots.items():
+        entry = _normalize_plot_entry(plot_key, plot_entry)
+        desc_id = _sanitize_html_id(plot_key, used_ids)
+
+        escaped_title = html.escape(str(entry["title"]), quote=True)
+        escaped_image = html.escape(str(entry["image"]), quote=True)
+        escaped_alt = html.escape(str(entry["alt"]), quote=True)
+        escaped_description = html.escape(str(entry["description"]), quote=True)
+        escaped_desc_id = html.escape(desc_id, quote=True)
+
+        details_html = ""
+        if entry["table_rows"]:
+            rows_html = "".join(f"""
+                                <tr>
+                                    <th scope="row">{html.escape(str(label), quote=True)}</th>
+                                    <td>{html.escape(str(value), quote=True)}</td>
+                                </tr>""" for label, value in entry["table_rows"])
+            details_html = f"""
+                    <details class="mt-2">
+                        <summary class="chart-summary-toggle">View summary statistics for {escaped_title}</summary>
+                        <table class="table table-sm table-striped mt-2 mb-0 chart-summary-table">
+                            <caption>{escaped_title} Summary Statistics</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Statistic</th>
+                                    <th scope="col">Value</th>
+                                </tr>
+                            </thead>
+                            <tbody>{rows_html}
+                            </tbody>
+                        </table>
+                    </details>"""
+
         plots_html += f"""
         <div class="col-md-6 mb-4">
             <div class="card">
                 <div class="card-body">
-                    <h5 class="card-title text-center">{title.replace("_", " ").title()}</h5>
-                    <img src="{base64_img}" class="img-fluid" alt="{title}">
+                    <h5 class="card-title text-center">{escaped_title}</h5>
+                    <figure class="mb-0">
+                        <img src="{escaped_image}" class="img-fluid" alt="{escaped_alt}" aria-describedby="{escaped_desc_id}">
+                        <figcaption id="{escaped_desc_id}" class="text-muted small mt-2">{escaped_description}</figcaption>
+                    </figure>{details_html}
                 </div>
             </div>
         </div>
@@ -287,6 +488,17 @@ def generate_html_report(plots, config_table_html, output_path):
             .table-striped tbody tr:nth-of-type(odd) {{
                 background-color: rgba(0,0,0,.05);
             }}
+            .chart-summary-toggle {{
+                cursor: pointer;
+                font-size: 0.9rem;
+                font-weight: 500;
+            }}
+            .chart-summary-table caption {{
+                caption-side: top;
+                font-weight: 600;
+                padding-top: 0.25rem;
+                padding-bottom: 0.25rem;
+            }}
         </style>
     </head>
     <body>
@@ -306,7 +518,7 @@ def generate_html_report(plots, config_table_html, output_path):
     """
 
     try:
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             f.write(html_template)
     except IOError as e:
         print(f"Error writing HTML report to {output_path}: {e}")
