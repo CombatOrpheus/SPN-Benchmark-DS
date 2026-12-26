@@ -514,35 +514,112 @@ def _bicgstab_csr_jacobi_numba(
     return maxiter
 
 
+@numba.njit(
+    numba.int64(
+        numba.float64[:, ::1],
+        numba.float64[::1],
+        numba.float64[::1],
+        numba.float64,
+    ),
+    cache=True,
+    nogil=True,
+)
+def _verify_and_normalize_dense_numba(A_dense, b_sq, cand, tol):
+    """Fused finiteness check, L2 residual check, negative clipping, and in-place normalization.
+
+    Returns:
+        0: Valid solution; ``cand`` has been clipped and normalized in place.
+        1: Non-finite entry or residual exceeds ``tol`` (caller should try fallbacks).
+        2: Valid residual, but ``prob_sum <= 1e-9`` (caller should return failure immediately).
+    """
+    n = cand.shape[0]
+    for i in range(n):
+        if not math.isfinite(cand[i]):
+            return 1
+
+    res_sq = 0.0
+    for i in range(n):
+        acc = 0.0
+        for j in range(n):
+            acc += A_dense[i, j] * cand[j]
+        diff = acc - b_sq[i]
+        res_sq += diff * diff
+
+    if not math.isfinite(res_sq) or not math.isfinite(tol) or res_sq > tol * tol:
+        return 1
+
+    prob_sum = 0.0
+    for i in range(n):
+        val = cand[i]
+        if val < 0.0:
+            cand[i] = 0.0
+        else:
+            prob_sum += val
+
+    if not (prob_sum > 1e-9):
+        return 2
+
+    for i in range(n):
+        cand[i] /= prob_sum
+
+    return 0
+
+
 def _solve_dense_array(A_dense: np.ndarray, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
-    """Solves a dense square system using LU solve, absorbing-state check, and SVD lstsq fallback."""
+    """Solves a dense square system using LU solve, absorbing-state check, and SVD lstsq fallback.
+
+    Returns normalized non-negative steady-state probabilities and status code 0 on success,
+    or (None, -1) on failure.
+    """
+    if not (A_dense.dtype == np.float64 and A_dense.flags.c_contiguous):
+        A_dense = np.ascontiguousarray(A_dense, dtype=np.float64)
+    if not (b_sq.ndim == 1 and b_sq.dtype == np.float64 and b_sq.flags.c_contiguous):
+        b_sq = np.ascontiguousarray(b_sq, dtype=np.float64).ravel()
+
+    b_norm_f = float(b_norm)
+    tol = 1e-4 * (b_norm_f + 1.0)
     try:
         cand = np.linalg.solve(A_dense, b_sq)
-        if np.all(np.isfinite(cand)):
-            res = np.linalg.norm(A_dense @ cand - b_sq)
-            if res <= 1e-4 * (b_norm + 1.0):
-                return cand, 0
+        status = _verify_and_normalize_dense_numba(A_dense, b_sq, cand, tol)
+        if status == 0:
+            return cand, 0
+        if status == 2:
+            return None, -1
     except np.linalg.LinAlgError:
         pass
 
-    if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_dense @ b_sq - b_sq) <= 1e-5 * (b_norm + 1.0):
-        return b_sq.copy(), 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
 
-    try:
-        cand = np.linalg.lstsq(A_dense, b_sq, rcond=None)[0]
-        if np.all(np.isfinite(cand)):
-            res = np.linalg.norm(A_dense @ cand - b_sq)
-            if res <= 1e-3 * (b_norm + 1.0):
+        if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_dense @ b_sq - b_sq) <= 1e-5 * (b_norm_f + 1.0):
+            cand = b_sq.copy()
+            cand[cand < 0.0] = 0.0
+            prob_sum = cand.sum()
+            if prob_sum > 1e-9:
+                cand /= prob_sum
                 return cand, 0
-    except np.linalg.LinAlgError:
-        pass
+            return None, -1
+
+        try:
+            cand = np.linalg.lstsq(A_dense, b_sq, rcond=None)[0]
+            status = _verify_and_normalize_dense_numba(A_dense, b_sq, cand, 1e-3 * (b_norm_f + 1.0))
+            if status == 0:
+                return cand, 0
+            if status == 2:
+                return None, -1
+        except np.linalg.LinAlgError:
+            pass
 
     return None, -1
 
 
 def _solve_dense_square(A_sq: csr_array, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
     """Solves a square system (n <= 512) using dense LU solve with SVD lstsq fallback."""
-    return _solve_dense_array(A_sq.toarray(), b_sq, b_norm)
+    return _solve_dense_array(
+        np.ascontiguousarray(A_sq.toarray(), dtype=np.float64),
+        np.ascontiguousarray(b_sq, dtype=np.float64).ravel(),
+        b_norm,
+    )
 
 
 def _align_shifted_csr_rows(A_csr: csr_array, b_sq: np.ndarray) -> Tuple[csr_array, np.ndarray, np.ndarray]:
@@ -570,99 +647,99 @@ def _align_shifted_csr_rows(A_csr: csr_array, b_sq: np.ndarray) -> Tuple[csr_arr
 def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
     """Solves for steady-state probabilities using adaptive dense and row-aligned preconditioned Krylov solvers."""
     try:
+        m, n = A_sq.shape
+
+        if m == n:
+            if n == 0:
+                return None
+
+            b_norm = float(np.linalg.norm(b_sq))
+
+            # Fast path for small square systems (<= 128 states) and medium dense-in-CSR matrices
+            # (<= 512 states, fill density > 0.25) using dense LU solve with SVD lstsq fallback.
+            if n <= 128 or (n <= 512 and (A_sq.nnz / (n * n)) > 0.25):
+                probs, info = _solve_dense_square(A_sq, b_sq, b_norm)
+                return probs if info == 0 else None
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
             probs = None
             info = -1
-            m, n = A_sq.shape
 
             if m == n:
-                if n == 0:
-                    return None
+                # Sparse square system with n > 128.
+                A_csr = A_sq if isinstance(A_sq, csr_array) else A_sq.tocsr()
 
-                b_norm = np.linalg.norm(b_sq)
-
-                # Fast path for small square systems (<= 128 states) and medium dense-in-CSR matrices
-                # (<= 512 states, fill density > 0.25) using dense LU solve with SVD lstsq fallback.
-                if n <= 128 or (n <= 512 and (A_sq.nnz / (n * n)) > 0.25):
-                    probs, info = _solve_dense_square(A_sq, b_sq, b_norm)
-                    if info != 0:
-                        return None
+                # Fast check for absorbing final state where b_sq is already an exact solution.
+                if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_csr @ b_sq - b_sq) <= 1e-5 * (b_norm + 1.0):
+                    probs = b_sq.copy()
+                    info = 0
                 else:
-                    # Sparse square system with n > 128.
-                    A_csr = A_sq if isinstance(A_sq, csr_array) else A_sq.tocsr()
+                    # Row-align shifted generator diagonal and run compiled Numba CSR
+                    # Jacobi-preconditioned BiCGSTAB with a bounded iteration cap.
+                    A_work, b_work, diag = _align_shifted_csr_rows(A_csr, b_sq)
 
-                    # Fast check for absorbing final state where b_sq is already an exact solution.
-                    if np.all(np.isfinite(b_sq)) and np.linalg.norm(A_csr @ b_sq - b_sq) <= 1e-5 * (b_norm + 1.0):
-                        probs = b_sq.copy()
-                        info = 0
+                    (
+                        scratch_inv_diag,
+                        scratch_x,
+                        scratch_r,
+                        scratch_rtilde,
+                        scratch_p,
+                        scratch_phat,
+                        scratch_v,
+                        scratch_shat,
+                        scratch_t,
+                    ) = _get_bicgstab_scratchpad(n)
+
+                    info = _bicgstab_csr_jacobi_numba(
+                        n,
+                        np.ascontiguousarray(A_work.data, dtype=np.float64),
+                        np.ascontiguousarray(A_work.indices, dtype=np.int32),
+                        np.ascontiguousarray(A_work.indptr, dtype=np.int32),
+                        np.ascontiguousarray(diag, dtype=np.float64),
+                        np.ascontiguousarray(b_work, dtype=np.float64),
+                        1e-5,
+                        1e-5,
+                        min(200, n),
+                        scratch_inv_diag,
+                        scratch_x,
+                        scratch_r,
+                        scratch_rtilde,
+                        scratch_p,
+                        scratch_phat,
+                        scratch_v,
+                        scratch_shat,
+                        scratch_t,
+                    )
+                    if info == 0:
+                        probs = scratch_x[:n].copy()
                     else:
-                        # Row-align shifted generator diagonal and run compiled Numba CSR
-                        # Jacobi-preconditioned BiCGSTAB with a bounded iteration cap.
-                        A_work, b_work, diag = _align_shifted_csr_rows(A_csr, b_sq)
+                        info = -1
 
-                        (
-                            scratch_inv_diag,
-                            scratch_x,
-                            scratch_r,
-                            scratch_rtilde,
-                            scratch_p,
-                            scratch_phat,
-                            scratch_v,
-                            scratch_shat,
-                            scratch_t,
-                        ) = _get_bicgstab_scratchpad(n)
-
-                        info = _bicgstab_csr_jacobi_numba(
-                            n,
-                            np.ascontiguousarray(A_work.data, dtype=np.float64),
-                            np.ascontiguousarray(A_work.indices, dtype=np.int32),
-                            np.ascontiguousarray(A_work.indptr, dtype=np.int32),
-                            np.ascontiguousarray(diag, dtype=np.float64),
-                            np.ascontiguousarray(b_work, dtype=np.float64),
-                            1e-5,
-                            1e-5,
-                            min(200, n),
-                            scratch_inv_diag,
-                            scratch_x,
-                            scratch_r,
-                            scratch_rtilde,
-                            scratch_p,
-                            scratch_phat,
-                            scratch_v,
-                            scratch_shat,
-                            scratch_t,
-                        )
-                        if info == 0:
-                            probs = scratch_x[:n].copy()
+                    if info != 0:
+                        if n <= 512:
+                            # Bounded dense fallback (<= 2 MB) handles rank-deficient SPN matrices
+                            # cleanly without lsqr stalls.
+                            probs, info = _solve_dense_square(A_work, b_work, b_norm)
+                            return probs if info == 0 else None
                         else:
-                            info = -1
-
-                        if info != 0:
-                            if n <= 512:
-                                # Bounded dense fallback (<= 2 MB) handles rank-deficient SPN matrices
-                                # cleanly without lsqr stalls.
-                                probs, info = _solve_dense_square(A_work, b_work, b_norm)
-                                if info != 0:
-                                    return None
+                            inv_diag_gmres = scratch_inv_diag[:n].copy()
+                            M = LinearOperator((n, n), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
+                            cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
+                            if info == 0 and np.all(np.isfinite(cand)):
+                                probs = cand
                             else:
-                                inv_diag_gmres = scratch_inv_diag[:n].copy()
-                                M = LinearOperator((n, n), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
-                                cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
-                                if info == 0 and np.all(np.isfinite(cand)):
-                                    probs = cand
-                                else:
-                                    info = -1
+                                info = -1
 
-                                if info != 0:
-                                    # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python
-                                    probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
-                                        A_work, b_work, atol=1e-5, btol=1e-5
-                                    )
-                                    if istop not in (1, 2):
-                                        return None
-                                    info = 0
+                            if info != 0:
+                                # lsqr is robust against singular/ill-conditioned matrices and doesn't crash Python
+                                probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
+                                    A_work, b_work, atol=1e-5, btol=1e-5
+                                )
+                                if istop not in (1, 2):
+                                    return None
+                                info = 0
             else:
                 # Non-square system: lsqr is robust against over/under-determined matrices
                 probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
@@ -720,14 +797,9 @@ def _run_sgn_task(
         b_sq[-1] = 1.0
 
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                cand, info = _solve_dense_array(A_dense, b_sq, 1.0)
+            cand, info = _solve_dense_array(A_dense, b_sq, 1.0)
             if info == 0 and cand is not None:
-                cand[cand < 0] = 0
-                prob_sum = cand.sum()
-                if prob_sum > 1e-9:
-                    steady_state_probs = cand / prob_sum
+                steady_state_probs = cand
         except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
             pass
     else:

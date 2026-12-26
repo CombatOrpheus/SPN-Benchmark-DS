@@ -682,3 +682,167 @@ def test_solve_for_steady_state_sparse_concurrent_joblib(prefer):
     for i in range(len(results)):
         for j in range(i + 1, len(results)):
             assert not np.shares_memory(results[i], results[j])
+
+
+def test_verify_and_normalize_dense_numba_status_codes():
+    """_verify_and_normalize_dense_numba returns 0 on valid, 1 on NaN/bad residual, and 2 on zero-sum."""
+    from spn_datasets.generator.SPN import _verify_and_normalize_dense_numba
+
+    A = np.eye(3, dtype=np.float64)
+    b = np.array([0.6, 0.4, -1e-12], dtype=np.float64)
+
+    cand_ok = b.copy()
+    assert _verify_and_normalize_dense_numba(A, b, cand_ok, 1e-4) == 0
+    assert cand_ok[2] == 0.0
+    assert np.allclose(cand_ok, np.array([0.6, 0.4, 0.0]), atol=1e-15, rtol=0.0)
+
+    cand_nan = np.array([0.5, np.nan, 0.5], dtype=np.float64)
+    assert _verify_and_normalize_dense_numba(A, b, cand_nan, 1e-4) == 1
+
+    cand_bad_res = np.array([0.5, 0.5, 0.0], dtype=np.float64)
+    assert _verify_and_normalize_dense_numba(A, b, cand_bad_res, 1e-4) == 1
+
+    b_neg = np.array([-1.0, -2.0, 1e-12], dtype=np.float64)
+    cand_zero_sum = b_neg.copy()
+    assert _verify_and_normalize_dense_numba(A, b_neg, cand_zero_sum, 1e-4) == 2
+
+
+def test_solve_dense_array_normal_and_zero_warnings():
+    """Fast-path dense solves return normalized probabilities and emit zero warnings."""
+    import warnings
+    from scipy.sparse import csr_array
+    from spn_datasets.generator import SPN
+
+    vertices = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2], dtype=np.int32)
+    rates = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    A_csr, b_sq = compute_state_equation(vertices, edges, arc_transitions, rates)
+    A_dense = A_csr.toarray()
+    expected = np.array([6.0 / 11.0, 3.0 / 11.0, 2.0 / 11.0], dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ = np.linalg.solve(A_dense, b_sq)
+        probs_arr, info = SPN._solve_dense_array(A_dense, b_sq, float(np.linalg.norm(b_sq)))
+        probs_ss = solve_for_steady_state(csr_array(A_csr), b_sq)
+        probs_task, _, _, ok = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+    assert len(caught) == 0
+    assert info == 0 and probs_arr is not None
+    assert ok is True and probs_task is not None and probs_ss is not None
+    assert np.isclose(probs_arr.sum(), 1.0, atol=1e-15, rtol=0.0)
+    assert np.allclose(probs_arr, expected, atol=1e-12, rtol=0.0)
+    assert np.allclose(probs_ss, expected, atol=1e-12, rtol=0.0)
+    assert np.allclose(probs_task, expected, atol=1e-12, rtol=0.0)
+
+
+def test_solve_dense_array_singular_lstsq_fallback():
+    """Singular consistent dense systems fall back to lstsq and return normalized probabilities."""
+    from spn_datasets.generator.SPN import _solve_dense_array
+
+    # Rank-2 consistent system: x0 = x1, x0 + x1 + x2 = 1 -> min-norm solution [1/3, 1/3, 1/3]
+    # Note: A @ b_sq != b_sq so absorbing-state shortcut does not trigger.
+    A_dense = np.array(
+        [
+            [1.0, -1.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    b_sq = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    probs, info = _solve_dense_array(A_dense, b_sq, float(np.linalg.norm(b_sq)))
+    assert info == 0
+    assert probs is not None
+    assert np.isclose(probs.sum(), 1.0, atol=1e-15, rtol=0.0)
+    assert np.all(probs >= 0.0)
+    assert np.linalg.norm(A_dense @ probs - b_sq) <= 1e-12
+
+
+def test_solve_dense_array_absorbing_state_fallback_normalized_and_isolated():
+    """Absorbing-state fallback normalizes a copy of b_sq without aliasing or mutating b_sq."""
+    from spn_datasets.generator.SPN import _solve_dense_array
+
+    # Singular matrix (col 0 == col 2) with A @ b_sq == b_sq
+    A_dense = np.array(
+        [
+            [0.0, -2.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    b_sq = np.array([0.0, 0.0, 2.0], dtype=np.float64)
+    b_snapshot = b_sq.copy()
+
+    probs, info = _solve_dense_array(A_dense, b_sq, float(np.linalg.norm(b_sq)))
+    assert info == 0
+    assert probs is not None
+    assert np.allclose(probs, np.array([0.0, 0.0, 1.0]), atol=1e-15, rtol=0.0)
+    assert not np.shares_memory(probs, b_sq)
+    assert np.array_equal(b_sq, b_snapshot)
+
+
+def test_solve_dense_array_tiny_negative_clip_and_renormalize():
+    """Tiny negative values in the dense LU solution are clipped to 0.0 and renormalized."""
+    from spn_datasets.generator.SPN import _solve_dense_array
+
+    A_dense = np.eye(3, dtype=np.float64)
+    b_sq = np.array([0.75, 0.25, -1e-12], dtype=np.float64)
+
+    probs, info = _solve_dense_array(A_dense, b_sq, float(np.linalg.norm(b_sq)))
+    assert info == 0
+    assert probs is not None
+    assert probs[2] == 0.0
+    assert np.isclose(probs.sum(), 1.0, atol=1e-15, rtol=0.0)
+    assert np.allclose(probs, np.array([0.75, 0.25, 0.0]), atol=1e-15, rtol=0.0)
+
+
+def test_solve_dense_array_zero_sum_returns_failure_without_fallbacks():
+    """A valid LU solve with prob_sum <= 1e-9 returns (None, -1) immediately without invoking fallbacks."""
+    from unittest.mock import patch
+    from spn_datasets.generator.SPN import _solve_dense_array
+
+    A_dense = np.eye(3, dtype=np.float64)
+    b_sq = np.array([-1.0, -2.0, 1e-12], dtype=np.float64)
+
+    with patch("numpy.linalg.lstsq", side_effect=AssertionError("lstsq fallback should not be called")):
+        probs, info = _solve_dense_array(A_dense, b_sq, float(np.linalg.norm(b_sq)))
+
+    assert probs is None
+    assert info == -1
+
+
+def test_solve_dense_square_and_array_non_contiguous_b_sq():
+    """Non-contiguous strided and 2D b_sq inputs work identically across dense solver entry points."""
+    from spn_datasets.generator.SPN import _solve_dense_array, _solve_dense_square
+
+    vertices = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2], dtype=np.int32)
+    rates = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    A_csr, b_contig = compute_state_equation(vertices, edges, arc_transitions, rates)
+    A_dense = A_csr.toarray()
+    b_norm = float(np.linalg.norm(b_contig))
+
+    expected = solve_for_steady_state(A_csr, b_contig)
+    assert expected is not None
+
+    b_strided = np.array([0.0, 99.0, 0.0, 99.0, 1.0, 99.0], dtype=np.float64)[::2]
+    assert not b_strided.flags.c_contiguous
+    b_col = b_contig.reshape(-1, 1)
+
+    probs_sq_strided, info_sq = _solve_dense_square(A_csr, b_strided, b_norm)
+    probs_arr_strided, info_arr = _solve_dense_array(A_dense, b_strided, b_norm)
+    probs_ss_strided = solve_for_steady_state(A_csr, b_strided)
+    probs_sq_col, info_col = _solve_dense_square(A_csr, b_col, b_norm)
+
+    assert info_sq == 0 and info_arr == 0 and info_col == 0
+    assert np.allclose(probs_sq_strided, expected, atol=1e-15, rtol=0.0)
+    assert np.allclose(probs_arr_strided, expected, atol=1e-15, rtol=0.0)
+    assert np.allclose(probs_ss_strided, expected, atol=1e-15, rtol=0.0)
+    assert np.allclose(probs_sq_col, expected, atol=1e-15, rtol=0.0)
