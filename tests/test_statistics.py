@@ -56,6 +56,16 @@ def test_statistics_script_runs_successfully():
             content = f.read()
             assert len(content) > 0, "The HTML report is empty."
             assert "SPN Dataset Statistical Report" in content, "Report title is missing."
+            assert (
+                '<div class="table-responsive" tabindex="0" role="region" aria-label="Generation Configuration">'
+                in content
+            ), "Responsive table wrapper is missing."
+            assert "config-table" in content, "config-table class is missing."
+            assert "overflow-wrap: anywhere" in content, "overflow-wrap: anywhere CSS rule is missing."
+            assert "word-break: break-word" in content, "word-break: break-word CSS rule is missing."
+            assert "overflow-x: auto" in content, "overflow-x: auto CSS fallback is missing."
+            assert "@media (max-width: 576px)" in content, "Mobile media query is missing."
+            assert "table-layout: fixed" in content, "table-layout: fixed CSS rule is missing."
 
 
 def test_main_calls_generate_plots_and_create_config_table_once(monkeypatch, tmp_path):
@@ -217,3 +227,21 @@ def test_load_data_packed_hdf5_edge_cases(tmp_path):
         hf.create_dataset("arr_vlist_shapes", data=np.array([10, 20], dtype=np.int64))
     df, _ = gen_stats.load_data(one_d_file)
     assert list(zip(df["places"], df["transitions"], df["states"])) == [(4, 0, 10), (5, 0, 20)]
+
+
+def test_create_config_table_responsive_wrapper_and_empty_fallback():
+    """Verifies create_config_table wraps non-empty tables in an accessible container and preserves empty fallback."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    empty_html = gen_stats.create_config_table({})
+    assert empty_html == "<p>No configuration data found.</p>"
+    assert "table-responsive" not in empty_html
+    assert 'role="region"' not in empty_html
+
+    config_html = gen_stats.create_config_table({"number_of_samples_to_generate": 100, "minimum_number_of_places": 5})
+    assert config_html.startswith(
+        '<div class="table-responsive" tabindex="0" role="region" aria-label="Generation Configuration">'
+    )
+    assert config_html.endswith("</div>")
+    assert "config-table" in config_html
+    assert "number_of_samples_to_generate" in config_html
