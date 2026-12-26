@@ -5,6 +5,9 @@ It partitions the data into a grid, samples from each grid cell, and then
 packages the data for use with DGL.
 """
 
+import argparse
+from contextlib import ExitStack
+import json
 from pathlib import Path
 import numpy as np
 import h5py
@@ -12,6 +15,8 @@ from tqdm import tqdm
 from spn_datasets.utils import DataUtil as DU
 from spn_datasets.utils import FileWriter as FW
 from spn_datasets.generator import DataTransformation as dts
+
+CELL_DATA_FILENAME = "samples.jsonl"
 
 
 def get_grid_index(value, grid_boundaries):
@@ -49,18 +54,23 @@ def _initialize_grid(grid_dir, accumulate_data, config):
     # The number of directories is one more than the number of boundaries
     for i in range(len(grid_config["row_p"]) + 1):
         for j in range(len(grid_config["col_m"]) + 1):
-            DU.create_directory(grid_dir / f"p{i+1}" / f"m{j+1}")
+            cell_dir = grid_dir / f"p{i+1}" / f"m{j+1}"
+            DU.create_directory(cell_dir)
+            if not accumulate_data:
+                cell_file = cell_dir / CELL_DATA_FILENAME
+                if cell_file.exists():
+                    cell_file.unlink()
 
     return grid_config
 
 
 def partition_data_into_grid(grid_dir, accumulate_data, raw_data_path, config):
-    """Partitions raw data into a grid structure.
+    """Partitions raw data into a grid structure using one JSONL file per populated cell.
 
     Args:
         grid_dir (str): The directory to store the grid data.
         accumulate_data (bool): Whether to accumulate data or start fresh.
-        raw_data_path (str): The path to the raw data JSON file.
+        raw_data_path (str): The path to the raw data JSONL file.
         config (dict): The configuration dictionary.
     """
     grid_dir = Path(grid_dir)
@@ -71,14 +81,22 @@ def partition_data_into_grid(grid_dir, accumulate_data, raw_data_path, config):
 
     # Load data from the JSONL file, which returns a generator
     all_data_generator = DU.load_jsonl_file(raw_data_path)
+    file_mode = "a" if accumulate_data else "w"
+    cell_handles = {}
 
-    for data in all_data_generator:
-        p_idx = get_grid_index(len(data["petri_net"]), row_p)
-        m_idx = get_grid_index(len(data["arr_vlist"]), col_m)
-        dir_counts[p_idx - 1, m_idx - 1] += 1
+    with ExitStack() as stack:
+        for data in all_data_generator:
+            p_idx = get_grid_index(len(data["petri_net"]), row_p)
+            m_idx = get_grid_index(len(data["arr_vlist"]), col_m)
+            dir_counts[p_idx - 1, m_idx - 1] += 1
 
-        save_path = grid_dir / f"p{p_idx}" / f"m{m_idx}" / f"data{int(dir_counts[p_idx-1, m_idx-1])}.json"
-        DU.save_data_to_json_file(save_path, data)
+            cell_key = (p_idx, m_idx)
+            handle = cell_handles.get(cell_key)
+            if handle is None:
+                save_path = grid_dir / f"p{p_idx}" / f"m{m_idx}" / CELL_DATA_FILENAME
+                handle = stack.enter_context(open(save_path, file_mode, encoding="utf-8"))
+                cell_handles[cell_key] = handle
+            FW.write_to_jsonl(handle, data)
 
     grid_config["json_count"] = dir_counts.tolist()
     DU.save_data_to_json_file(grid_dir / "config.json", grid_config)
@@ -95,8 +113,8 @@ def sample_and_transform_data(config):
 
     for i in range(num_place_bins):
         for j in range(num_marking_bins):
-            directory_path = grid_data_loc / f"p{i+1}" / f"m{j+1}"
-            sampled_list = DU.sample_json_files_from_directory(config["samples_per_grid"], str(directory_path))
+            cell_file = grid_data_loc / f"p{i+1}" / f"m{j+1}" / CELL_DATA_FILENAME
+            sampled_list = DU.sample_from_jsonl_file(config["samples_per_grid"], cell_file)
             all_data.extend(sampled_list)
 
     transformed_data = []
@@ -119,13 +137,8 @@ def package_dataset(config, data):
     if output_format == "hdf5":
         with h5py.File(output_path, "w") as hf:
             hf.attrs["generation_config"] = json.dumps(config, cls=FW.NumpyEncoder)
-            dataset_group = hf.create_group("dataset_samples")
-
-            print(f"Writing {len(data)} samples to HDF5...")
-            for i, sample in enumerate(tqdm(data, desc="Writing to HDF5")):
-                sample_group = dataset_group.create_group(f"sample_{i:07d}")
-                FW.write_to_hdf5(sample_group, sample)
-
+            print(f"Writing {len(data)} samples to HDF5 (packed)...")
+            FW.write_packed_hdf5(hf, data)
             hf.attrs["total_samples_written"] = len(data)
         print(f"HDF5 file '{output_path}' created successfully.")
 
@@ -137,10 +150,6 @@ def package_dataset(config, data):
             for sample in tqdm(data, desc="Writing to JSONL"):
                 FW.write_to_jsonl(f, sample)
         print(f"JSONL file '{output_path}' created successfully.")
-
-
-import argparse
-import json
 
 
 def main():

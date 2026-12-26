@@ -7,9 +7,13 @@ import numpy as np
 import toml
 import json
 
+from spn_datasets.utils import augment_data
+from spn_datasets.utils import FileWriter as FW
+from spn_datasets.utils.HDF5Reader import SPNDataReader
+
 
 def create_dummy_hdf5_dataset(filepath, num_samples=2):
-    """Creates a small HDF5 dataset for testing augmentation."""
+    """Creates a small legacy unpacked HDF5 dataset for testing augmentation."""
     config = {"original_data": True}
     with h5py.File(filepath, "w") as hf:
         hf.attrs["generation_config"] = json.dumps(config)
@@ -24,6 +28,27 @@ def create_dummy_hdf5_dataset(filepath, num_samples=2):
             sample_group.create_dataset("arr_vlist", data=np.random.rand(5, 3))
             sample_group.create_dataset("arr_edge", data=np.random.rand(5, 2))
             sample_group.create_dataset("arr_tranidx", data=np.random.rand(5))
+
+
+def create_dummy_packed_hdf5_dataset(filepath, num_samples=3):
+    """Creates a small packed columnar HDF5 dataset for testing augmentation."""
+    samples = []
+    for i in range(num_samples):
+        petri_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 1], [0, 0, 1, 0, 1]], dtype=np.int64)
+        samples.append(
+            {
+                "petri_net": petri_net,
+                "arr_vlist": np.arange((4 + i) * 3, dtype=np.float64).reshape(4 + i, 3),
+                "arr_edge": np.arange((4 + i) * 2, dtype=np.int64).reshape(4 + i, 2),
+                "arr_tranidx": np.arange(4 + i, dtype=np.int64),
+                "spn_mu": float(i + 1.5),
+            }
+        )
+    with h5py.File(filepath, "w") as hf:
+        hf.attrs["generation_config"] = json.dumps({"original_data": True})
+        FW.write_packed_hdf5(hf, samples)
+        hf.attrs["total_samples_written"] = len(samples)
+    return samples
 
 
 def create_dummy_augmentation_config(filepath):
@@ -48,7 +73,7 @@ def create_dummy_augmentation_config(filepath):
 def test_augmentation_script_runs_successfully():
     """
     Tests that the augment_data.py script runs without errors
-    and produces an augmented dataset.
+    and produces a packed HDF5 augmented dataset.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         input_file = os.path.join(tmpdir, "test_dataset.hdf5")
@@ -81,7 +106,81 @@ def test_augmentation_script_runs_successfully():
         assert os.path.exists(output_file), "The augmented output file was not created."
 
         with h5py.File(output_file, "r") as hf:
-            assert "dataset_samples" in hf, "Dataset group missing in output."
-            # Check that some new samples were created. The exact number is non-deterministic.
-            assert len(hf["dataset_samples"]) > 0, "No samples were generated in the output file."
+            assert "dataset_samples" not in hf, "Output should use packed HDF5, not legacy dataset_samples group."
             assert "augmentation_config" in hf.attrs, "Augmentation config missing from metadata."
+            assert "total_samples_written" in hf.attrs, "total_samples_written missing from metadata."
+            assert hf.attrs["total_samples_written"] > 0, "No samples were generated in the output file."
+
+        with SPNDataReader(output_file) as reader:
+            assert len(reader) > 0, "SPNDataReader found no samples in packed output."
+            first_sample = reader.get_sample(0)
+            assert "petri_net" in first_sample
+
+
+def test_load_dataset_supports_packed_and_legacy_hdf5():
+    """Tests that augment_data.load_dataset loads both packed and legacy HDF5 files accurately."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        packed_file = os.path.join(tmpdir, "packed.hdf5")
+        legacy_file = os.path.join(tmpdir, "legacy.hdf5")
+
+        expected_packed = create_dummy_packed_hdf5_dataset(packed_file, num_samples=3)
+        create_dummy_hdf5_dataset(legacy_file, num_samples=2)
+
+        loaded_packed = augment_data.load_dataset(packed_file)
+        assert len(loaded_packed) == len(expected_packed)
+        for actual, expected in zip(loaded_packed, expected_packed):
+            assert set(actual.keys()) == set(expected.keys())
+            for key, exp_val in expected.items():
+                if isinstance(exp_val, np.ndarray):
+                    assert actual[key].shape == exp_val.shape
+                    assert actual[key].dtype == exp_val.dtype
+                    np.testing.assert_array_equal(actual[key], exp_val)
+                else:
+                    assert actual[key] == exp_val
+
+        loaded_legacy = augment_data.load_dataset(legacy_file)
+        assert len(loaded_legacy) == 2
+        assert all("petri_net" in sample for sample in loaded_legacy)
+
+
+def test_save_dataset_writes_packed_hdf5_and_jsonl():
+    """Tests that save_dataset writes packed HDF5 with root attributes and preserves JSONL output."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        samples = [
+            {
+                "petri_net": np.array([[1, 0, 1], [0, 1, 1]], dtype=np.int64),
+                "arr_vlist": np.array([[1, 0], [0, 1]], dtype=np.int64),
+                "spn_mu": 3.5,
+            },
+            {
+                "petri_net": np.array([[1, 0, 0, 1], [0, 1, 1, 0]], dtype=np.int64),
+                "arr_vlist": np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int64),
+                "spn_mu": 7.25,
+            },
+        ]
+        config = {"number_of_parallel_jobs": 1, "enable_add_edge": True}
+
+        hdf5_out = os.path.join(tmpdir, "out.hdf5")
+        augment_data.save_dataset(hdf5_out, samples, config)
+
+        with h5py.File(hdf5_out, "r") as hf:
+            assert "dataset_samples" not in hf
+            assert "petri_net_data" in hf
+            assert "petri_net_ptr" in hf
+            assert "petri_net_shapes" in hf
+            assert json.loads(hf.attrs["augmentation_config"]) == config
+            assert hf.attrs["total_samples_written"] == len(samples)
+
+        with SPNDataReader(hdf5_out) as reader:
+            assert len(reader) == len(samples)
+            for actual, expected in zip(reader, samples):
+                np.testing.assert_array_equal(actual["petri_net"], expected["petri_net"])
+                np.testing.assert_array_equal(actual["arr_vlist"], expected["arr_vlist"])
+                assert actual["spn_mu"] == expected["spn_mu"]
+
+        jsonl_out = os.path.join(tmpdir, "out.jsonl")
+        augment_data.save_dataset(jsonl_out, samples, config)
+        with open(jsonl_out, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        assert len(lines) == 3
+        assert json.loads(lines[0]) == config

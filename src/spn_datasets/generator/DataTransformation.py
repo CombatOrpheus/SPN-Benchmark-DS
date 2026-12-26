@@ -112,8 +112,11 @@ def _generate_rate_variations(base_variation, num_variations):
                 "spn_steadypro": s_probs,
                 "spn_markdens": m_dens,
                 "spn_allmus": avg_marks,
-                "spn_mu": avg_marks.sum(),
+                "spn_mu": float(avg_marks.sum()),
             }
+            for prop_key in ("is_deadlock_free", "is_reversible", "is_safe", "max_tokens"):
+                if prop_key in base_variation:
+                    new_result[prop_key] = base_variation[prop_key]
             rate_variations.append(new_result)
     return rate_variations
 

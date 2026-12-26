@@ -15,6 +15,7 @@ from joblib import Parallel, delayed
 from spn_datasets.generator import DataTransformation as DT
 from spn_datasets.utils import DataUtil as DU
 from spn_datasets.utils import FileWriter as FW
+from spn_datasets.utils.HDF5Reader import SPNDataReader
 
 
 def setup_arg_parser():
@@ -51,12 +52,9 @@ def load_dataset(filepath):
     samples = []
     print(f"Loading dataset from {filepath}...")
     if file_ext == ".hdf5":
-        with h5py.File(filepath, "r") as hf:
-            dataset_group = hf.get("dataset_samples")
-            if dataset_group:
-                for sample_name in tqdm(dataset_group, desc="Loading HDF5 samples"):
-                    sample_data = {key: val[:] for key, val in dataset_group[sample_name].items()}
-                    samples.append(sample_data)
+        with SPNDataReader(filepath) as reader:
+            for sample in tqdm(reader, total=len(reader), desc="Loading HDF5 samples"):
+                samples.append(sample)
     elif file_ext == ".jsonl":
         with open(filepath, "r") as f:
             next(f)  # Skip config line
@@ -80,10 +78,7 @@ def save_dataset(filepath, samples, config):
     if file_ext == ".hdf5":
         with h5py.File(filepath, "w") as hf:
             hf.attrs["augmentation_config"] = json.dumps(config, cls=FW.NumpyEncoder)
-            dataset_group = hf.create_group("dataset_samples")
-            for i, sample in enumerate(tqdm(samples, desc="Writing to HDF5")):
-                sample_group = dataset_group.create_group(f"sample_{i:07d}")
-                FW.write_to_hdf5(sample_group, sample)
+            FW.write_packed_hdf5(hf, samples)
             hf.attrs["total_samples_written"] = len(samples)
     elif file_ext == ".jsonl":
         with open(filepath, "w") as f:
