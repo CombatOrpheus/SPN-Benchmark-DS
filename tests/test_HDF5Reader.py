@@ -236,6 +236,7 @@ def test_context_manager_caches_and_clears_metadata(packed_hdf5_path):
     assert reader._data_datasets is None
     assert reader._ptrs is None
     assert reader._shapes is None
+    assert reader._shape_tuples is None
     assert reader._scalar_datasets is None
 
     with patch("spn_datasets.utils.HDF5Reader.h5py.File", wraps=real_h5py_file) as mock_file:
@@ -246,11 +247,19 @@ def test_context_manager_caches_and_clears_metadata(packed_hdf5_path):
             assert set(reader._data_datasets.keys()) == {"petri_net", "spn_steadypro"}
             assert set(reader._ptrs.keys()) == {"petri_net", "spn_steadypro"}
             assert set(reader._shapes.keys()) == {"petri_net", "spn_steadypro"}
+            assert set(reader._shape_tuples.keys()) == {"petri_net", "spn_steadypro"}
             assert set(reader._scalar_datasets.keys()) == {"is_deadlock_free", "max_tokens", "spn_mu", "label"}
             for ptr_arr in reader._ptrs.values():
                 assert isinstance(ptr_arr, np.ndarray)
-            for shape_arr in reader._shapes.values():
+            for key, shape_arr in reader._shapes.items():
                 assert isinstance(shape_arr, np.ndarray)
+                tuples = reader._shape_tuples[key]
+                assert isinstance(tuples, list)
+                assert len(tuples) == 15
+                assert all(isinstance(t, tuple) and all(isinstance(dim, int) for dim in t) for t in tuples)
+                assert tuples == [tuple(int(x) for x in row) for row in shape_arr]
+            for scalar_arr in reader._scalar_datasets.values():
+                assert isinstance(scalar_arr, np.ndarray)
 
     # All caches must be cleared on __exit__
     assert reader._file is None
@@ -261,6 +270,7 @@ def test_context_manager_caches_and_clears_metadata(packed_hdf5_path):
     assert reader._data_datasets is None
     assert reader._ptrs is None
     assert reader._shapes is None
+    assert reader._shape_tuples is None
     assert reader._scalar_datasets is None
 
     # Re-entering should work cleanly
@@ -380,3 +390,49 @@ def test_constructor_defaults_and_validation(packed_hdf5_path):
     for bad_rdcc in [-1, False, 1.5, "1024"]:
         with pytest.raises(ValueError, match="rdcc_nbytes"):
             SPNDataReader(path, rdcc_nbytes=bad_rdcc)
+
+
+def test_get_sample_zero_hdf5_scalar_reads_and_exact_types(packed_hdf5_path):
+    path, _ = packed_hdf5_path
+    expected = [_baseline_read_packed_sample(path, i) for i in range(15)]
+
+    orig_getitem = h5py.Dataset.__getitem__
+    accessed_datasets = []
+
+    def tracking_getitem(ds, args):
+        accessed_datasets.append(ds.name)
+        return orig_getitem(ds, args)
+
+    with SPNDataReader(path) as reader:
+        with patch.object(h5py.Dataset, "__getitem__", tracking_getitem):
+            for i in range(15):
+                sample = reader.get_sample(i)
+                _assert_samples_equal(sample, expected[i])
+                assert type(sample["label"]) is str
+
+    # Only packed *_data datasets should be read from HDF5 during get_sample;
+    # zero HDF5 reads should occur for 1D scalar columns or *_shapes/*_ptr.
+    assert accessed_datasets
+    assert set(accessed_datasets) == {"/petri_net_data", "/spn_steadypro_data"}
+
+
+def test_multidim_unpacked_dataset_not_preloaded(tmp_path):
+    path = tmp_path / "multidim_unpacked.hdf5"
+    scalar_vals = np.arange(5, dtype=np.int64)
+    matrix_vals = np.arange(15, dtype=np.float32).reshape(5, 3)
+
+    with h5py.File(path, "w") as hf:
+        hf.create_dataset("scalar_col", data=scalar_vals)
+        hf.create_dataset("matrix_col", data=matrix_vals)
+
+    with SPNDataReader(path, batch_size=2) as reader:
+        assert len(reader) == 5
+        assert isinstance(reader._scalar_datasets["scalar_col"], np.ndarray)
+        assert isinstance(reader._scalar_datasets["matrix_col"], h5py.Dataset)
+
+        iter_samples = list(reader)
+        assert len(iter_samples) == 5
+        for i in range(5):
+            expected = {"scalar_col": scalar_vals[i], "matrix_col": matrix_vals[i]}
+            _assert_samples_equal(iter_samples[i], expected)
+            _assert_samples_equal(reader.get_sample(i), expected)
