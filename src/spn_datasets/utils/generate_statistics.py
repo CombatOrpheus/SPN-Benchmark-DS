@@ -369,7 +369,7 @@ def create_config_table(config):
     ]
     rows_html = "\n        ".join(rows)
     html_table = (
-        '<table class="table table-striped mt-4">\n'
+        '<table class="table table-striped mt-4 config-table">\n'
         '    <caption class="sr-only">Generation Configuration Parameters</caption>\n'
         "    <thead>\n"
         "        <tr>\n"
@@ -383,7 +383,11 @@ def create_config_table(config):
         "</table>"
     )
     print("Generated configuration table.")
-    return html_table
+    return (
+        '<div class="table-responsive" tabindex="0" role="region" aria-label="Generation Configuration">'
+        f"{html_table}"
+        "</div>"
+    )
 
 
 def _sanitize_html_id(raw_key, used_ids):
@@ -501,6 +505,25 @@ def generate_html_report(plots, config_table_html, output_path):
             }}
             .table-striped tbody tr:nth-of-type(odd) {{
                 background-color: rgba(0,0,0,.05);
+            }}
+            .table-responsive {{
+                max-width: 100%;
+                overflow-x: auto;
+            }}
+            .img-fluid {{
+                max-width: 100%;
+                height: auto;
+            }}
+            .config-table th,
+            .config-table td {{
+                overflow-wrap: anywhere;
+                word-break: break-word;
+            }}
+            @media (max-width: 576px) {{
+                .config-table {{
+                    table-layout: fixed;
+                    width: 100%;
+                }}
             }}
             .chart-summary-toggle {{
                 cursor: pointer;

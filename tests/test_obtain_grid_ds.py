@@ -15,6 +15,7 @@ sys.path.append(str(Path(__file__).parent.parent.absolute()))
 import SPNGenerate
 from spn_datasets.utils import obtain_grid_ds as ObtainGridDS
 from spn_datasets.utils import DataUtil as DU
+from spn_datasets.utils.HDF5Reader import SPNDataReader
 
 
 class TestObtainGridDS:
@@ -108,11 +109,23 @@ class TestObtainGridDS:
         final_output_path = self.output_loc / self.grid_config["output_file"]
         assert final_output_path.exists(), "Final grid dataset was not created."
 
-        # Check content of HDF5 file
+        # Check per-cell JSONL staging (no per-sample data*.json files)
+        assert list(self.grid_temp_loc.rglob("data*.json")) == []
+        jsonl_files = list(self.grid_temp_loc.rglob(ObtainGridDS.CELL_DATA_FILENAME))
+        assert len(jsonl_files) > 0
+
+        # Check content of HDF5 file (must be packed, not legacy dataset_samples)
         if self.grid_config["output_format"] == "hdf5":
             with h5py.File(final_output_path, "r") as f:
-                assert "dataset_samples" in f
+                assert "dataset_samples" not in f
+                assert "generation_config" in f.attrs
                 assert f.attrs["total_samples_written"] > 0
+                expected_count = int(f.attrs["total_samples_written"])
+
+            with SPNDataReader(final_output_path) as reader:
+                assert len(reader) == expected_count
+                sample = reader.get_sample(0)
+                assert "petri_net" in sample
 
     def test_get_grid_index(self):
         """Tests the get_grid_index function with various values."""
@@ -172,16 +185,107 @@ class TestObtainGridDS:
             grid_config,
         )
 
-        # Check that files were created in the correct cells
-        assert len(list((self.grid_temp_loc / "p1" / "m1").iterdir())) == 2
-        assert len(list((self.grid_temp_loc / "p2" / "m2").iterdir())) == 1
-        assert len(list((self.grid_temp_loc / "p3" / "m2").iterdir())) == 1
+        # Regression check: no per-sample data*.json files are written
+        assert list(self.grid_temp_loc.rglob("data*.json")) == []
+
+        # Check that at most one JSONL file was created per populated cell with expected line counts
+        p1_m1_files = list((self.grid_temp_loc / "p1" / "m1").iterdir())
+        assert [p.name for p in p1_m1_files] == [ObtainGridDS.CELL_DATA_FILENAME]
+        assert len((self.grid_temp_loc / "p1" / "m1" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()) == 2
+
+        p2_m2_files = list((self.grid_temp_loc / "p2" / "m2").iterdir())
+        assert [p.name for p in p2_m2_files] == [ObtainGridDS.CELL_DATA_FILENAME]
+        assert len((self.grid_temp_loc / "p2" / "m2" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()) == 1
+
+        p3_m2_files = list((self.grid_temp_loc / "p3" / "m2").iterdir())
+        assert [p.name for p in p3_m2_files] == [ObtainGridDS.CELL_DATA_FILENAME]
+        assert len((self.grid_temp_loc / "p3" / "m2" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()) == 1
+
         # Check an empty cell
         assert len(list((self.grid_temp_loc / "p1" / "m2").iterdir())) == 0
 
+        # Check config.json counts
+        saved_config = DU.load_json_file(self.grid_temp_loc / "config.json")
+        assert saved_config["json_count"][0][0] == 2
+        assert saved_config["json_count"][1][1] == 1
+        assert saved_config["json_count"][2][1] == 1
+        assert saved_config["json_count"][0][1] == 0
+
+    def test_partition_accumulate_and_overwrite_modes(self):
+        """Tests that accumulate_data=True appends records and accumulate_data=False overwrites cell files."""
+        batch1_path = self.temp_dir / "batch1.jsonl"
+        batch2_path = self.temp_dir / "batch2.jsonl"
+
+        with open(batch1_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({}) + "\n")
+            f.write(json.dumps({"petri_net": [0] * 5, "arr_vlist": [0] * 5, "id": 1}) + "\n")
+            f.write(json.dumps({"petri_net": [0] * 12, "arr_vlist": [0] * 20, "id": 2}) + "\n")
+
+        with open(batch2_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({}) + "\n")
+            f.write(json.dumps({"petri_net": [0] * 6, "arr_vlist": [0] * 6, "id": 3}) + "\n")
+
+        grid_config = {
+            "places_grid_boundaries": [10, 20],
+            "markings_grid_boundaries": [15],
+        }
+
+        # Initial fresh run
+        ObtainGridDS.partition_data_into_grid(self.grid_temp_loc, False, str(batch1_path), grid_config)
+        # Accumulate second batch
+        ObtainGridDS.partition_data_into_grid(self.grid_temp_loc, True, str(batch2_path), grid_config)
+
+        p1_m1_lines = (self.grid_temp_loc / "p1" / "m1" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()
+        assert [json.loads(line)["id"] for line in p1_m1_lines] == [1, 3]
+        p2_m2_lines = (self.grid_temp_loc / "p2" / "m2" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()
+        assert [json.loads(line)["id"] for line in p2_m2_lines] == [2]
+
+        accum_config = DU.load_json_file(self.grid_temp_loc / "config.json")
+        assert accum_config["json_count"][0][0] == 2
+        assert accum_config["json_count"][1][1] == 1
+
+        # Fresh overwrite run with only batch2 should reset counts and remove stale cell files
+        ObtainGridDS.partition_data_into_grid(self.grid_temp_loc, False, str(batch2_path), grid_config)
+        p1_m1_lines = (self.grid_temp_loc / "p1" / "m1" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()
+        assert [json.loads(line)["id"] for line in p1_m1_lines] == [3]
+        assert not (self.grid_temp_loc / "p2" / "m2" / ObtainGridDS.CELL_DATA_FILENAME).exists()
+
+        fresh_config = DU.load_json_file(self.grid_temp_loc / "config.json")
+        assert fresh_config["json_count"][0][0] == 1
+        assert fresh_config["json_count"][1][1] == 0
+
+    def test_sample_from_jsonl_file_filters_and_reservoir_samples(self):
+        """Tests DataUtil.sample_from_jsonl_file with spn_mu filtering and reservoir sampling."""
+        jsonl_path = self.temp_dir / "cell_samples.jsonl"
+        records = [
+            {"id": 0, "spn_mu": -100.1},  # excluded
+            {"id": 1, "spn_mu": -100.0},  # included
+            {"id": 2, "spn_mu": 0.0},  # included
+            {"id": 3, "spn_mu": 100.0},  # included
+            {"id": 4, "spn_mu": 100.1},  # excluded
+            {"id": 5, "spn_mu": 42.5},  # included
+        ]
+        with open(jsonl_path, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+
+        np.random.seed(42)
+        sampled = DU.sample_from_jsonl_file(2, jsonl_path)
+        assert len(sampled) == 2
+        assert all(-100 <= rec["spn_mu"] <= 100 for rec in sampled)
+        assert len({rec["id"] for rec in sampled}) == 2
+
+        # Requesting more than available valid records returns all valid records
+        all_valid = DU.sample_from_jsonl_file(10, jsonl_path)
+        assert {rec["id"] for rec in all_valid} == {1, 2, 3, 5}
+
+        # Missing file or non-positive count returns empty list
+        assert DU.sample_from_jsonl_file(5, self.temp_dir / "missing.jsonl") == []
+        assert DU.sample_from_jsonl_file(0, jsonl_path) == []
+
     def test_package_dataset_formats(self):
-        """Tests that both HDF5 and JSONL packaging formats work."""
-        dummy_data = [{"sample": i} for i in range(5)]
+        """Tests that both packed HDF5 and JSONL packaging formats work."""
+        dummy_data = [{"sample": i, "arr": np.array([i, i + 1], dtype=np.int64)} for i in range(5)]
 
         # Test HDF5
         hdf5_config = self.grid_config.copy()
@@ -191,7 +295,15 @@ class TestObtainGridDS:
         hdf5_path = self.output_loc / "test.hdf5"
         assert hdf5_path.exists()
         with h5py.File(hdf5_path, "r") as f:
+            assert "dataset_samples" not in f
+            assert "generation_config" in f.attrs
             assert f.attrs["total_samples_written"] == 5
+
+        with SPNDataReader(hdf5_path) as reader:
+            assert len(reader) == 5
+            for i, rec in enumerate(reader):
+                assert rec["sample"] == i
+                np.testing.assert_array_equal(rec["arr"], np.array([i, i + 1], dtype=np.int64))
 
         # Test JSONL
         jsonl_config = self.grid_config.copy()

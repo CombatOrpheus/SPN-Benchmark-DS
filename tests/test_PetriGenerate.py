@@ -20,6 +20,9 @@ from spn_datasets.generator.PetriGenerate import (
     refine_parallel_place,
     refine_resource_cycle,
     generate_modular_petri_net,
+    _gcd_int64,
+    _normalize_p_inv_inplace,
+    _apply_parallel_place_inplace,
 )
 from spn_datasets.generator.SPN import is_connected
 
@@ -335,3 +338,155 @@ def test_generate_modular_petri_net_structural_diversity():
 
     assert len(signatures) >= 5
     assert len(marking_counts) >= 4
+
+
+@pytest.mark.parametrize("marks_lower_limit", [10, 20])
+def test_generate_p_invariant_marking_floor_acceptance_and_invariants(marks_lower_limit):
+    """Verify p_invariant respects marks_lower_limit with high acceptance and preserves all structural invariants."""
+    np.random.seed(42)
+    accepted = 0
+    total = 120
+    pub = 50
+    marks_upper_limit = 200
+
+    for _ in range(total):
+        p = np.random.randint(5, 16)
+        t = np.random.randint(5, 16)
+        mat = generate_p_invariant_petri_net(p, t, pub, marks_upper_limit, marks_lower_limit)
+
+        assert mat.shape == (p, 2 * t + 1)
+        assert mat.dtype == np.int32
+        pre = mat[:, :t]
+        post = mat[:, t : 2 * t]
+        assert np.all((pre == 0) | (pre == 1))
+        assert np.all((post == 0) | (post == 1))
+        assert is_connected(mat)
+
+        y = _find_strictly_positive_p_invariant(mat)
+        assert y is not None
+        assert np.allclose(y @ (post - pre), 0.0, atol=1e-6)
+        assert np.all(mat[:, -1] <= pub)
+
+        vertices, _, _, _, is_bounded = generate_reachability_graph(
+            mat, place_upper_limit=pub, max_markings_to_explore=marks_upper_limit
+        )
+        assert is_bounded is True
+        assert np.max(vertices) <= pub
+        if len(vertices) >= marks_lower_limit:
+            accepted += 1
+
+    assert accepted / total >= 0.95
+
+
+@pytest.mark.parametrize(
+    "marks_lower_limit,min_acceptance",
+    [
+        (10, 0.90),
+        (20, 0.85),
+    ],
+)
+def test_generate_modular_marking_floor_acceptance_and_invariants(marks_lower_limit, min_acceptance):
+    """Verify modular_refinement respects marks_lower_limit with high acceptance and preserves liveness/reversibility."""
+    np.random.seed(42)
+    accepted = 0
+    total = 120
+    pub = 50
+    marks_upper_limit = 200
+
+    for _ in range(total):
+        p = np.random.randint(5, 16)
+        t = np.random.randint(5, 16)
+        mat = generate_modular_petri_net(
+            p,
+            t,
+            marks_lower_limit=marks_lower_limit,
+            marks_upper_limit=marks_upper_limit,
+            place_upper_bound=pub,
+        )
+
+        assert mat.shape == (p, 2 * t + 1)
+        assert mat.dtype == np.int32
+        assert is_connected(mat)
+
+        vertices, edges, _, num_t, is_bounded = ArrGra.generate_reachability_graph(
+            mat, place_upper_limit=pub, max_markings_to_explore=marks_upper_limit, return_unbounded_graph=False
+        )
+        assert num_t == t
+        if is_bounded:
+            assert np.max(vertices) <= pub
+            props = SPN.compute_qualitative_properties(vertices, edges)
+            assert props["is_deadlock_free"] is True
+            assert props["is_reversible"] is True
+            if len(vertices) >= marks_lower_limit:
+                accepted += 1
+
+    assert accepted / total >= min_acceptance
+
+
+def test_gcd_int64_and_normalize_p_inv_negative_safe():
+    """Verify _gcd_int64 handles negative values and _normalize_p_inv_inplace divides by positive GCD."""
+    assert _gcd_int64(-12, 18) == 6
+    assert _gcd_int64(12, -18) == 6
+    assert _gcd_int64(-12, -18) == 6
+    assert _gcd_int64(0, -8) == 8
+    assert _gcd_int64(0, 0) == 0
+
+    p_inv = np.array([12, 18, 24, 0], dtype=np.int64)
+    _normalize_p_inv_inplace(p_inv, 3)
+    assert np.array_equal(p_inv[:3], np.array([2, 3, 4], dtype=np.int64))
+
+    p_inv_neg = np.array([-12, 18, -24], dtype=np.int64)
+    _normalize_p_inv_inplace(p_inv_neg, 3)
+    assert np.array_equal(p_inv_neg, np.array([-2, 3, -4], dtype=np.int64))
+
+
+def test_apply_parallel_place_inplace_near_int64_max():
+    """Verify _apply_parallel_place_inplace avoids int64 overflow and preserves P-invariant."""
+    half_max = np.int64(4611686018427387903)
+    # Build a 3-place, 1-transition net: p0 -> t0 -> p1 (with p2 self-loop)
+    # Use all-odd weights exceeding half_int64_max to force the overflow-avoidance path.
+    pre = np.zeros((4, 1), dtype=np.int32)
+    post = np.zeros((4, 1), dtype=np.int32)
+    m0 = np.array([1, 0, 1, 0], dtype=np.int32)
+    pre[0, 0] = 1
+    post[1, 0] = 1
+    pre[2, 0] = 1
+    post[2, 0] = 1
+
+    # All-odd weights where p_inv[0] == p_inv[1] > half_int64_max
+    w_big = half_max + np.int64(2)  # odd: 4611686018427387905
+    p_inv = np.array([w_big, w_big, np.int64(1), np.int64(0)], dtype=np.int64)
+
+    cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, 3, 1)
+    assert cur_p == 4
+    assert np.all(p_inv[:4] > 0)
+    # Verify exact P-invariant y^T (Post - Pre) == 0 using arbitrary-precision Python ints
+    incidence = (post[:4, :1] - pre[:4, :1]).astype(object)
+    y = [int(v) for v in p_inv[:4]]
+    assert sum(y[i] * int(incidence[i, 0]) for i in range(4)) == 0
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (1500, 15),
+        (3000, 30),
+    ],
+)
+def test_generate_modular_petri_net_large_skewed_no_overflow(num_places, num_transitions):
+    """Regression test: large skewed dimensions must not raise ZeroDivisionError or corrupt matrices."""
+    net = generate_modular_petri_net(num_places, num_transitions)
+    assert net.shape == (num_places, 2 * num_transitions + 1)
+    assert net.dtype == np.int32
+
+    pre = net[:, :num_transitions]
+    post = net[:, num_transitions : 2 * num_transitions]
+    m0 = net[:, -1]
+
+    assert np.all(pre >= 0)
+    assert np.all(post >= 0)
+    assert np.all(m0 >= 0)
+    assert np.sum(m0) > 0
+    assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
+    assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
+    assert SPN.is_connected(net)
