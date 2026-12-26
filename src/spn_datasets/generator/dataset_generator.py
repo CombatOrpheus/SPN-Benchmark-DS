@@ -127,8 +127,11 @@ class DatasetGenerator:
             if n_jobs == 1:
                 augmented_lists = [self.augment_single_spn(sample) for sample in tqdm(valid_samples, desc="Augmenting")]
             else:
+                worker_config = {**self.config, "number_of_parallel_jobs": 1}
+                worker_generator = type(self)(worker_config)
                 augmented_lists = Parallel(n_jobs=n_jobs, backend="loky")(
-                    delayed(self.augment_single_spn)(sample) for sample in tqdm(valid_samples, desc="Augmenting")
+                    delayed(worker_generator.augment_single_spn)(sample)
+                    for sample in tqdm(valid_samples, desc="Augmenting")
                 )
             for sample_list in augmented_lists:
                 all_samples.extend(sample_list)

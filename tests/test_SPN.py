@@ -213,3 +213,133 @@ def test_compute_qualitative_properties_disconnected_reachability():
     # 2 cannot reach 0. So not reversible.
     assert props["is_reversible"] is False
     assert props["is_deadlock_free"] is True  # All nodes have outgoing edges.
+
+
+def test_run_sgn_task_dense_fast_path_matches_csr_normal_graph():
+    """Dense fast path matches baseline CSR assembly and solve for normal small graphs."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 0], [1, 0], [2, 1]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2, 3, 4, 1], dtype=np.int32)
+    rates = np.array([2.5, 1.5, 3.0, 4.0, 0.5], dtype=np.float64)
+
+    probs_dense, density_dense, avg_dense, success = _run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert success is True
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+    density_csr, avg_csr = compute_average_markings(vertices, probs_csr)
+
+    assert np.allclose(probs_dense, probs_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(density_dense, density_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(avg_dense, avg_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_dense_fast_path_duplicate_edges_and_self_loops():
+    """Dense fast path merges duplicate edges and self-loops identically to CSR sum_duplicates."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[2, 0], [1, 1], [0, 2]], dtype=np.int32)
+    # Duplicate edges (0 -> 1) and (1 -> 2) with different transitions, plus a self-loop (1 -> 1)
+    edges = np.array(
+        [[0, 1], [0, 1], [1, 2], [1, 2], [2, 0], [1, 1]],
+        dtype=np.int32,
+    )
+    arc_transitions = np.array([0, 1, 2, 0, 3, 1], dtype=np.int32)
+    rates = np.array([1.2, 3.4, 2.1, 5.0], dtype=np.float64)
+
+    probs_dense, _, _, success = _run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert success is True
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+
+    assert np.allclose(probs_dense, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_singular_system_triggers_sparse_fallback():
+    """Singular small systems fall back from dense np.linalg.solve to compute_state_equation + solve_for_steady_state."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    # Disconnected two-component Markov chain (0 <-> 1 and 2 <-> 3) has a singular steady-state matrix.
+    vertices = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 0], [2, 3], [3, 2]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 0, 1], dtype=np.int32)
+    rates = np.array([2.0, 3.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 1
+
+    if probs_csr is None:
+        assert success is False
+        assert probs_task is None
+    else:
+        assert success is True
+        assert np.allclose(probs_task, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_large_system_uses_sparse_path():
+    """Systems with N > 128 bypass the dense fast path and match baseline CSR results."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    n = 135
+    vertices = np.column_stack([np.arange(n, dtype=np.int32), np.arange(n, 0, -1, dtype=np.int32)])
+    # Simple ergodic ring 0 -> 1 -> ... -> n-1 -> 0
+    edges = np.column_stack([np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n])
+    arc_transitions = np.zeros(n, dtype=np.int32)
+    rates = np.array([2.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+    assert probs_csr is not None
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 1
+
+    assert success is True
+    assert np.allclose(probs_task, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_bypasses_compute_state_equation_for_small_graphs():
+    """Regression guard: _run_sgn_task does not call compute_state_equation when N <= 128 and dense solve succeeds."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    vertices = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2], dtype=np.int32)
+    rates = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    with patch.object(SPN, "compute_state_equation", side_effect=AssertionError("CSR path should not be called")):
+        probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+    assert success is True
+    assert probs is not None
+    assert density is not None
+    assert avg is not None
+    assert np.isclose(probs.sum(), 1.0)
+
+
+def test_run_sgn_task_dense_returns_independent_arrays():
+    """Consecutive dense solves in the same thread must not mutate earlier returned probability arrays."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1], dtype=np.int32)
+
+    probs1, _, _, ok1 = _run_sgn_task(vertices, edges, arc_transitions, np.array([1.0, 3.0]))
+    probs1_copy = probs1.copy()
+    probs2, _, _, ok2 = _run_sgn_task(vertices, edges, arc_transitions, np.array([3.0, 1.0]))
+
+    assert ok1 and ok2
+    assert np.allclose(probs1, probs1_copy, atol=0.0, rtol=0.0)
+    assert not np.allclose(probs1, probs2)

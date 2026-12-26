@@ -258,3 +258,42 @@ class TestDatasetGenerator(unittest.TestCase):
         self.assertIsNotNone(sample)
         self.assertTrue(sample["is_deadlock_free"])
         self.assertTrue(sample["is_reversible"])
+
+    @patch("spn_datasets.generator.DataTransformation.Parallel")
+    @patch("spn_datasets.generator.SPN.filter_spn")
+    @patch("spn_datasets.generator.dataset_generator.Parallel")
+    @patch("spn_datasets.generator.dataset_generator.DatasetGenerator.generate_single_spn")
+    def test_generate_dataset_flat_parallelism_and_no_config_mutation(
+        self, mock_generate, mock_outer_parallel, mock_filter_spn, mock_inner_parallel
+    ):
+        """Outer parallel augmentation passes a shallow copy with number_of_parallel_jobs=1 and never mutates config."""
+        outer_n_jobs = []
+
+        def fake_outer_parallel(n_jobs, backend="loky"):
+            outer_n_jobs.append(n_jobs)
+
+            def runner(tasks):
+                return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+
+            return runner
+
+        mock_outer_parallel.side_effect = fake_outer_parallel
+        base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]])
+        mock_generate.side_effect = [{"petri_net": base_net}, {"petri_net": base_net}]
+        mock_filter_spn.side_effect = lambda m, *args: ({"petri_net": m}, True)
+
+        cfg = dict(self.config)
+        cfg["number_of_parallel_jobs"] = 4
+        cfg["enable_add_edge"] = True
+        cfg["enable_delete_edge"] = True
+        cfg["min_parallel_candidates"] = 1
+        cfg["maximum_transformations_per_sample"] = 2
+
+        gen = DatasetGenerator(cfg)
+        samples = gen.generate_dataset()
+
+        self.assertEqual(outer_n_jobs, [4, 4])
+        mock_inner_parallel.assert_not_called()
+        self.assertEqual(cfg["number_of_parallel_jobs"], 4)
+        self.assertEqual(gen.config["number_of_parallel_jobs"], 4)
+        self.assertEqual(len(samples), 4)

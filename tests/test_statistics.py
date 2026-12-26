@@ -5,11 +5,12 @@ import tempfile
 import sys
 import h5py
 import numpy as np
+import pandas as pd
 import json
 
 
 class _SemanticReportParser(HTMLParser):
-    """Lightweight HTML parser to inspect landmarks, headings, and table semantics."""
+    """Lightweight HTML parser to inspect landmarks, headings, and config table semantics."""
 
     def __init__(self):
         super().__init__()
@@ -19,6 +20,7 @@ class _SemanticReportParser(HTMLParser):
         self.heading_ids = {}
         self.captions = []
         self.th_elements = []
+        self._in_chart_summary_table = False
         self._in_caption = False
         self._caption_buf = []
 
@@ -33,10 +35,12 @@ class _SemanticReportParser(HTMLParser):
             self.headings.append((level, attr_map))
             if "id" in attr_map:
                 self.heading_ids[attr_map["id"]] = level
-        elif tag == "caption":
+        elif tag == "table" and "chart-summary-table" in attr_map.get("class", ""):
+            self._in_chart_summary_table = True
+        elif tag == "caption" and not self._in_chart_summary_table:
             self._in_caption = True
             self._caption_buf = []
-        elif tag == "th":
+        elif tag == "th" and not self._in_chart_summary_table:
             self.th_elements.append(attr_map)
 
     def handle_data(self, data):
@@ -48,6 +52,78 @@ class _SemanticReportParser(HTMLParser):
             self.captions.append("".join(self._caption_buf).strip())
             self._in_caption = False
             self._caption_buf = []
+        elif tag == "table" and self._in_chart_summary_table:
+            self._in_chart_summary_table = False
+
+
+class _ReportHTMLParser(HTMLParser):
+    """Lightweight HTML parser to inspect chart accessibility structure."""
+
+    def __init__(self):
+        super().__init__()
+        self.images = []
+        self.figcaptions = {}
+        self.figures_count = 0
+        self.details_count = 0
+        self.summaries = []
+        self.chart_tables = []
+
+        self._current_figcaption_id = None
+        self._current_figcaption_text = []
+        self._in_summary = False
+        self._current_summary_text = []
+        self._current_table = None
+        self._in_caption = False
+        self._current_caption_text = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs_dict = dict(attrs)
+        if tag == "img":
+            self.images.append(attrs_dict)
+        elif tag == "figure":
+            self.figures_count += 1
+        elif tag == "figcaption":
+            self._current_figcaption_id = attrs_dict.get("id")
+            self._current_figcaption_text = []
+        elif tag == "details":
+            self.details_count += 1
+        elif tag == "summary":
+            self._in_summary = True
+            self._current_summary_text = []
+        elif tag == "table" and "chart-summary-table" in attrs_dict.get("class", ""):
+            self._current_table = {"caption": "", "col_headers": [], "row_headers": []}
+        elif self._current_table is not None:
+            if tag == "caption":
+                self._in_caption = True
+                self._current_caption_text = []
+            elif tag == "th":
+                scope = attrs_dict.get("scope")
+                if scope == "col":
+                    self._current_table["col_headers"].append(attrs_dict)
+                elif scope == "row":
+                    self._current_table["row_headers"].append(attrs_dict)
+
+    def handle_data(self, data):
+        if self._current_figcaption_id is not None:
+            self._current_figcaption_text.append(data)
+        if self._in_summary:
+            self._current_summary_text.append(data)
+        if self._in_caption:
+            self._current_caption_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "figcaption" and self._current_figcaption_id is not None:
+            self.figcaptions[self._current_figcaption_id] = "".join(self._current_figcaption_text).strip()
+            self._current_figcaption_id = None
+        elif tag == "summary" and self._in_summary:
+            self.summaries.append("".join(self._current_summary_text).strip())
+            self._in_summary = False
+        elif tag == "caption" and self._in_caption and self._current_table is not None:
+            self._current_table["caption"] = "".join(self._current_caption_text).strip()
+            self._in_caption = False
+        elif tag == "table" and self._current_table is not None:
+            self.chart_tables.append(self._current_table)
+            self._current_table = None
 
 
 def create_dummy_hdf5_dataset(filepath, num_samples=5):
@@ -100,23 +176,25 @@ def test_statistics_script_runs_successfully():
             assert len(content) > 0, "The HTML report is empty."
             assert "SPN Dataset Statistical Report" in content, "Report title is missing."
 
-        parser = _SemanticReportParser()
-        parser.feed(content)
+        semantic_parser = _SemanticReportParser()
+        semantic_parser.feed(content)
 
         # Exactly one <main> landmark
-        assert parser.main_count == 1, f"Expected 1 <main> landmark, found {parser.main_count}."
+        assert semantic_parser.main_count == 1, f"Expected 1 <main> landmark, found {semantic_parser.main_count}."
 
         # Two <section> landmarks labeled by <h2> headings
-        assert len(parser.sections) == 2, f"Expected 2 <section> landmarks, found {len(parser.sections)}."
-        for section_attrs in parser.sections:
+        assert (
+            len(semantic_parser.sections) == 2
+        ), f"Expected 2 <section> landmarks, found {len(semantic_parser.sections)}."
+        for section_attrs in semantic_parser.sections:
             labelled_by = section_attrs.get("aria-labelledby")
             assert labelled_by, "Each <section> must have an aria-labelledby attribute."
             assert (
-                parser.heading_ids.get(labelled_by) == 2
+                semantic_parser.heading_ids.get(labelled_by) == 2
             ), f"Section aria-labelledby='{labelled_by}' must reference an <h2> id."
 
         # Sequential heading levels (h1 -> h2 -> h3) without skips
-        heading_levels = [level for level, _ in parser.headings]
+        heading_levels = [level for level, _ in semantic_parser.headings]
         assert heading_levels[0] == 1, "Report must start with an <h1>."
         assert 2 in heading_levels, "Report must include <h2> section headings."
         assert 3 in heading_levels, "Report must include <h3> chart card headings."
@@ -124,12 +202,41 @@ def test_statistics_script_runs_successfully():
         for prev_level, curr_level in zip(heading_levels, heading_levels[1:]):
             assert curr_level <= prev_level + 1, f"Skipped heading level from h{prev_level} to h{curr_level}."
 
-        # Captioned table with scoped column headers and no inline right-alignment style
-        assert len(parser.captions) == 1 and parser.captions[0], "Config table must have a non-empty <caption>."
-        assert len(parser.th_elements) == 2, f"Expected 2 <th> column headers, found {len(parser.th_elements)}."
-        for th_attrs in parser.th_elements:
+        # Captioned config table with scoped column headers and no inline right-alignment style
+        assert (
+            len(semantic_parser.captions) == 1 and semantic_parser.captions[0]
+        ), "Config table must have a non-empty <caption>."
+        assert (
+            len(semantic_parser.th_elements) == 2
+        ), f"Expected 2 <th> column headers, found {len(semantic_parser.th_elements)}."
+        for th_attrs in semantic_parser.th_elements:
             assert th_attrs.get("scope") == "col", f"Expected <th scope='col'>, got {th_attrs}."
             assert "text-align: right" not in th_attrs.get("style", ""), "Unexpected inline right-aligned header style."
+
+        parser = _ReportHTMLParser()
+        parser.feed(content)
+
+        raw_keys = {"places_dist", "transitions_dist", "states_dist", "places_vs_transitions"}
+        assert len(parser.images) == 4, f"Expected 4 chart images, found {len(parser.images)}."
+        assert parser.figures_count == 4, f"Expected 4 <figure> elements, found {parser.figures_count}."
+        assert parser.details_count == 4, f"Expected 4 <details> elements, found {parser.details_count}."
+        assert len(parser.summaries) == 4
+        assert len(parser.chart_tables) == 4
+
+        for img in parser.images:
+            alt = img.get("alt", "").strip()
+            assert alt, "Chart <img> is missing descriptive alt text."
+            assert alt not in raw_keys, f"Chart <img> must not use raw key '{alt}' as alt text."
+
+            described_by = img.get("aria-describedby")
+            assert described_by, "Chart <img> is missing aria-describedby."
+            assert described_by in parser.figcaptions, f"aria-describedby='{described_by}' has no matching figcaption."
+            assert parser.figcaptions[described_by], f"Figcaption '{described_by}' is empty."
+
+        for table in parser.chart_tables:
+            assert table["caption"], "Summary table is missing a <caption>."
+            assert len(table["col_headers"]) == 2, "Summary table must have 2 <th scope='col'> headers."
+            assert len(table["row_headers"]) >= 5, "Summary table must have <th scope='row'> headers for statistics."
 
 
 def test_create_config_table_empty_returns_fallback():
@@ -338,3 +445,120 @@ def test_load_data_packed_hdf5_edge_cases(tmp_path):
         hf.create_dataset("arr_vlist_shapes", data=np.array([10, 20], dtype=np.int64))
     df, _ = gen_stats.load_data(one_d_file)
     assert list(zip(df["places"], df["transitions"], df["states"])) == [(4, 0, 10), (5, 0, 20)]
+
+
+def test_generate_plots_returns_accessible_metadata():
+    """Verifies generate_plots returns structured dicts with accurate summary statistics."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    stats_df = pd.DataFrame(
+        {
+            "places": [4, 6, 8, 10],
+            "transitions": [2, 4, 6, 8],
+            "states": [10, 20, 30, 40],
+        }
+    )
+    plots = gen_stats.generate_plots(stats_df)
+
+    expected_keys = ["places_dist", "transitions_dist", "states_dist", "places_vs_transitions"]
+    assert list(plots.keys()) == expected_keys
+
+    for key in expected_keys:
+        entry = plots[key]
+        assert isinstance(entry, dict)
+        assert set(entry.keys()) == {"image", "title", "alt", "description", "table_rows"}
+        assert entry["image"].startswith("data:image/png;base64,")
+        assert entry["alt"] != key
+        assert len(entry["table_rows"]) >= 5
+
+    places_rows = dict(plots["places_dist"]["table_rows"])
+    assert places_rows == {
+        "Count": "4",
+        "Minimum": "4",
+        "25th Percentile": "5.50",
+        "Median": "7",
+        "Mean": "7",
+        "75th Percentile": "8.50",
+        "Maximum": "10",
+    }
+
+    scatter_rows = dict(plots["places_vs_transitions"]["table_rows"])
+    assert scatter_rows["Count"] == "4"
+    assert scatter_rows["Places Range"] == "4 to 10"
+    assert scatter_rows["Transitions Range"] == "2 to 8"
+    assert scatter_rows["States Range"] == "10 to 40"
+    assert scatter_rows["Places-Transitions Correlation (Pearson r)"] == "1.00"
+
+
+def test_single_sample_and_constant_columns_format_correlation_as_na(tmp_path):
+    """Verifies n=1 and constant-value datasets format undefined correlation as N/A instead of nan."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    cases = [
+        ("single_sample", pd.DataFrame({"places": [5], "transitions": [3], "states": [12]})),
+        (
+            "constant_columns",
+            pd.DataFrame({"places": [7, 7, 7, 7], "transitions": [4, 4, 4, 4], "states": [15, 15, 15, 15]}),
+        ),
+    ]
+
+    for case_name, df in cases:
+        plots = gen_stats.generate_plots(df)
+        scatter = plots["places_vs_transitions"]
+        scatter_rows = dict(scatter["table_rows"])
+        assert scatter_rows["Places-Transitions Correlation (Pearson r)"] == "N/A"
+        assert "N/A" in scatter["alt"]
+        assert "N/A" in scatter["description"]
+        assert "nan" not in scatter["alt"].lower()
+        assert "nan" not in scatter["description"].lower()
+
+        report_path = tmp_path / f"{case_name}.html"
+        gen_stats.generate_html_report(plots, "<p>Config</p>", report_path)
+        html_content = report_path.read_text(encoding="utf-8")
+        assert ">N/A<" in html_content
+        assert ">nan<" not in html_content.lower()
+
+
+def test_generate_html_report_legacy_string_input_and_escaping(tmp_path):
+    """Verifies legacy dict[str, str] plot input works without TypeError and escapes HTML."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    legacy_plots = {
+        "places_dist": "data:image/png;base64,ZmFrZQ==",
+        "custom_<script>alert(1)</script>": "data:image/png;base64,ZmFrZTI=",
+    }
+    report_path = tmp_path / "legacy_report.html"
+    gen_stats.generate_html_report(legacy_plots, "<p>Config</p>", report_path)
+
+    content = report_path.read_text(encoding="utf-8")
+    assert "<script>" not in content.lower()
+    assert "&lt;Script&gt;Alert(1)&lt;/Script&gt;" in content
+
+    parser = _ReportHTMLParser()
+    parser.feed(content)
+
+    assert len(parser.images) == 2
+    assert parser.images[0]["alt"] == "Places Dist chart"
+    assert parser.images[0]["alt"] != "places_dist"
+    for img in parser.images:
+        desc_id = img.get("aria-describedby")
+        assert desc_id in parser.figcaptions
+        assert parser.figcaptions[desc_id]
+
+    structured_plots = {
+        "xss_chart": {
+            "image": "data:image/png;base64,ZmFrZQ==",
+            "title": 'Places & "Transitions" <1>',
+            "alt": 'Alt with "quotes" & <tag>',
+            "description": "Summary with <b>html</b>",
+            "table_rows": [("Metric <A>", '1 & "2"')],
+        }
+    }
+    structured_path = tmp_path / "structured_escape.html"
+    gen_stats.generate_html_report(structured_plots, "<p>Config</p>", structured_path)
+    structured_content = structured_path.read_text(encoding="utf-8")
+    assert "Places &amp; &quot;Transitions&quot; &lt;1&gt;" in structured_content
+    assert "Alt with &quot;quotes&quot; &amp; &lt;tag&gt;" in structured_content
+    assert "Summary with &lt;b&gt;html&lt;/b&gt;" in structured_content
+    assert "Metric &lt;A&gt;" in structured_content
+    assert "1 &amp; &quot;2&quot;" in structured_content
