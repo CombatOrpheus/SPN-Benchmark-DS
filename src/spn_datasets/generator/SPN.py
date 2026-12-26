@@ -14,6 +14,14 @@ from scipy.sparse.linalg import MatrixRankWarning, lsqr, bicgstab
 import threading
 
 _spn_scratchpad = threading.local()
+_DENSE_STATE_LIMIT = 128
+
+
+def _get_dense_state_scratchpad():
+    if not hasattr(_spn_scratchpad, "dense_A"):
+        _spn_scratchpad.dense_A = np.empty(_DENSE_STATE_LIMIT * _DENSE_STATE_LIMIT, dtype=np.float64)
+        _spn_scratchpad.dense_b = np.empty(_DENSE_STATE_LIMIT, dtype=np.float64)
+    return _spn_scratchpad.dense_A, _spn_scratchpad.dense_b
 
 
 def _get_compute_state_scratchpad(num_vertices, num_edges):
@@ -146,6 +154,29 @@ def _compute_state_equation_numba(
         current_ptr[row] += 1
 
     return num_nnz
+
+
+@numba.jit(nopython=True, cache=True)
+def _compute_state_equation_dense_numba(num_vertices, edges, arc_transitions, lambda_values, A_dense):
+    for i in range(num_vertices):
+        for j in range(num_vertices):
+            A_dense[i, j] = 0.0
+
+    num_edges = len(edges)
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        rate = lambda_values[arc_transitions[i]]
+
+        if src_idx > 0:
+            A_dense[src_idx - 1, src_idx] -= rate
+
+        if dest_idx > 0:
+            A_dense[dest_idx - 1, src_idx] += rate
+
+    last_row = num_vertices - 1
+    for j in range(num_vertices):
+        A_dense[last_row, j] = 1.0
 
 
 from scipy.sparse import csr_array
@@ -332,8 +363,38 @@ def _run_sgn_task(
         return None, None, None, False
 
     vertices_np = np.asarray(vertices, dtype=np.int32)
-    state_matrix, target_vector = compute_state_equation(vertices_np, edges, arc_transitions, transition_rates)
-    steady_state_probs = solve_for_steady_state(state_matrix, target_vector)
+    num_vertices = len(vertices_np)
+    steady_state_probs = None
+
+    if num_vertices <= _DENSE_STATE_LIMIT:
+        edges_arr = np.asarray(edges, dtype=np.int32)
+        if edges_arr.ndim == 1:
+            edges_arr = edges_arr.reshape(-1, 2)
+        arc_transitions_arr = np.asarray(arc_transitions, dtype=np.int32)
+        rates_arr = np.asarray(transition_rates, dtype=np.float64)
+
+        dense_A_buf, dense_b_buf = _get_dense_state_scratchpad()
+        A_dense = dense_A_buf[: num_vertices * num_vertices].reshape(num_vertices, num_vertices)
+        b_sq = dense_b_buf[:num_vertices]
+        _compute_state_equation_dense_numba(num_vertices, edges_arr, arc_transitions_arr, rates_arr, A_dense)
+        b_sq.fill(0.0)
+        b_sq[-1] = 1.0
+
+        try:
+            cand = np.linalg.solve(A_dense, b_sq)
+            if np.all(np.isfinite(cand)):
+                res = np.linalg.norm(A_dense @ cand - b_sq)
+                if res <= 1e-4 * (np.linalg.norm(b_sq) + 1.0):
+                    cand[cand < 0] = 0
+                    prob_sum = cand.sum()
+                    if prob_sum > 1e-9:
+                        steady_state_probs = cand / prob_sum
+        except np.linalg.LinAlgError:
+            pass
+
+    if steady_state_probs is None:
+        state_matrix, target_vector = compute_state_equation(vertices_np, edges, arc_transitions, transition_rates)
+        steady_state_probs = solve_for_steady_state(state_matrix, target_vector)
 
     if steady_state_probs is None:
         return None, None, None, False
