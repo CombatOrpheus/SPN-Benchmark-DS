@@ -9,6 +9,53 @@ import pandas as pd
 import json
 
 
+class _SemanticReportParser(HTMLParser):
+    """Lightweight HTML parser to inspect landmarks, headings, and config table semantics."""
+
+    def __init__(self):
+        super().__init__()
+        self.main_count = 0
+        self.sections = []
+        self.headings = []
+        self.heading_ids = {}
+        self.captions = []
+        self.th_elements = []
+        self._in_chart_summary_table = False
+        self._in_caption = False
+        self._caption_buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "main":
+            self.main_count += 1
+        elif tag == "section":
+            self.sections.append(attr_map)
+        elif tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            level = int(tag[1])
+            self.headings.append((level, attr_map))
+            if "id" in attr_map:
+                self.heading_ids[attr_map["id"]] = level
+        elif tag == "table" and "chart-summary-table" in attr_map.get("class", ""):
+            self._in_chart_summary_table = True
+        elif tag == "caption" and not self._in_chart_summary_table:
+            self._in_caption = True
+            self._caption_buf = []
+        elif tag == "th" and not self._in_chart_summary_table:
+            self.th_elements.append(attr_map)
+
+    def handle_data(self, data):
+        if self._in_caption:
+            self._caption_buf.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "caption" and self._in_caption:
+            self.captions.append("".join(self._caption_buf).strip())
+            self._in_caption = False
+            self._caption_buf = []
+        elif tag == "table" and self._in_chart_summary_table:
+            self._in_chart_summary_table = False
+
+
 class _ReportHTMLParser(HTMLParser):
     """Lightweight HTML parser to inspect chart accessibility structure."""
 
@@ -139,6 +186,43 @@ def test_statistics_script_runs_successfully():
             assert "@media (max-width: 576px)" in content, "Mobile media query is missing."
             assert "table-layout: fixed" in content, "table-layout: fixed CSS rule is missing."
 
+        semantic_parser = _SemanticReportParser()
+        semantic_parser.feed(content)
+
+        # Exactly one <main> landmark
+        assert semantic_parser.main_count == 1, f"Expected 1 <main> landmark, found {semantic_parser.main_count}."
+
+        # Two <section> landmarks labeled by <h2> headings
+        assert (
+            len(semantic_parser.sections) == 2
+        ), f"Expected 2 <section> landmarks, found {len(semantic_parser.sections)}."
+        for section_attrs in semantic_parser.sections:
+            labelled_by = section_attrs.get("aria-labelledby")
+            assert labelled_by, "Each <section> must have an aria-labelledby attribute."
+            assert (
+                semantic_parser.heading_ids.get(labelled_by) == 2
+            ), f"Section aria-labelledby='{labelled_by}' must reference an <h2> id."
+
+        # Sequential heading levels (h1 -> h2 -> h3) without skips
+        heading_levels = [level for level, _ in semantic_parser.headings]
+        assert heading_levels[0] == 1, "Report must start with an <h1>."
+        assert 2 in heading_levels, "Report must include <h2> section headings."
+        assert 3 in heading_levels, "Report must include <h3> chart card headings."
+        assert all(level <= 3 for level in heading_levels), f"Unexpected heading levels > h3: {heading_levels}"
+        for prev_level, curr_level in zip(heading_levels, heading_levels[1:]):
+            assert curr_level <= prev_level + 1, f"Skipped heading level from h{prev_level} to h{curr_level}."
+
+        # Captioned config table with scoped column headers and no inline right-alignment style
+        assert (
+            len(semantic_parser.captions) == 1 and semantic_parser.captions[0]
+        ), "Config table must have a non-empty <caption>."
+        assert (
+            len(semantic_parser.th_elements) == 2
+        ), f"Expected 2 <th> column headers, found {len(semantic_parser.th_elements)}."
+        for th_attrs in semantic_parser.th_elements:
+            assert th_attrs.get("scope") == "col", f"Expected <th scope='col'>, got {th_attrs}."
+            assert "text-align: right" not in th_attrs.get("style", ""), "Unexpected inline right-aligned header style."
+
         parser = _ReportHTMLParser()
         parser.feed(content)
 
@@ -163,6 +247,53 @@ def test_statistics_script_runs_successfully():
             assert table["caption"], "Summary table is missing a <caption>."
             assert len(table["col_headers"]) == 2, "Summary table must have 2 <th scope='col'> headers."
             assert len(table["row_headers"]) >= 5, "Summary table must have <th scope='row'> headers for statistics."
+
+
+def test_create_config_table_empty_returns_fallback():
+    """Verifies create_config_table({}) preserves the empty configuration fallback without a table."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    result = gen_stats.create_config_table({})
+    assert result == "<p>No configuration data found.</p>"
+    assert "<table" not in result
+
+
+def test_create_config_table_escapes_html_and_adds_semantics():
+    """Verifies create_config_table escapes HTML characters and emits caption and scoped th headers."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    table_html = gen_stats.create_config_table({"param<1>": 'a & "b" <script>'})
+
+    parser = _SemanticReportParser()
+    parser.feed(table_html)
+
+    assert len(parser.captions) == 1 and parser.captions[0]
+    assert len(parser.th_elements) == 2
+    assert all(th.get("scope") == "col" for th in parser.th_elements)
+    assert "param&lt;1&gt;" in table_html
+    assert "a &amp; &quot;b&quot; &lt;script&gt;" in table_html
+    assert "<script>" not in table_html
+
+
+def test_generate_html_report_empty_plots_preserves_landmarks_and_headings(tmp_path):
+    """Verifies empty plots dict still produces valid <main>, labeled <section>s, and sequential headings."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    output_file = tmp_path / "empty_plots_report.html"
+    config_html = gen_stats.create_config_table({"samples": 10})
+    gen_stats.generate_html_report({}, config_html, output_file)
+
+    content = output_file.read_text(encoding="utf-8")
+    parser = _SemanticReportParser()
+    parser.feed(content)
+
+    assert parser.main_count == 1
+    assert len(parser.sections) == 2
+    for section_attrs in parser.sections:
+        labelled_by = section_attrs.get("aria-labelledby")
+        assert labelled_by and parser.heading_ids.get(labelled_by) == 2
+    heading_levels = [level for level, _ in parser.headings]
+    assert heading_levels == [1, 2, 2]
 
 
 def test_main_calls_generate_plots_and_create_config_table_once(monkeypatch, tmp_path):
