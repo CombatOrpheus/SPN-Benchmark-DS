@@ -220,6 +220,7 @@ def test_generate_petri_net_variations_parallel_bounded_batches(
         "enable_rate_variations": True,
         "num_rate_variations_per_structure": 3,
         "max_candidates_per_structure": 50,
+        "min_parallel_candidates": 1,
         "number_of_parallel_jobs": 2,
         "maximum_transformations_per_sample": 5,
     }
@@ -263,3 +264,111 @@ def test_generate_candidate_matrices_shuffles_uniformly_below_max_candidates(bas
             first_op_types.add("add_token")
 
     assert first_op_types == {"delete_edge", "add_edge", "add_token"}
+
+
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.filter_spn")
+def test_generate_petri_net_variations_below_threshold_runs_sequentially(
+    mock_filter_spn, mock_parallel, base_petri_matrix
+):
+    """Candidate batches below min_parallel_candidates run sequentially without invoking Parallel."""
+    mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+
+    # Default threshold is 200; base_petri_matrix generates 10 candidates (< 200).
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_add_token": True,
+        "number_of_parallel_jobs": -1,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 10
+    mock_parallel.assert_not_called()
+    assert mock_filter_spn.call_count == 10
+
+
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.filter_spn")
+def test_generate_petri_net_variations_above_threshold_uses_parallel(mock_filter_spn, mock_parallel, base_petri_matrix):
+    """Standalone calls at or above min_parallel_candidates dispatch through joblib.Parallel."""
+
+    def fake_parallel(n_jobs):
+        def runner(tasks):
+            return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+
+        return runner
+
+    mock_parallel.side_effect = fake_parallel
+    mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_add_token": True,
+        "number_of_parallel_jobs": 2,
+        "min_parallel_candidates": 10,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 10
+    mock_parallel.assert_called_once_with(n_jobs=2)
+    assert mock_filter_spn.call_count == 10
+
+
+@patch("spn_datasets.generator.DataTransformation._is_worker_process", return_value=True)
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.filter_spn")
+def test_generate_petri_net_variations_in_worker_process_runs_sequentially(
+    mock_filter_spn, mock_parallel, mock_is_worker, base_petri_matrix
+):
+    """Inside a worker process, generate_petri_net_variations runs sequentially even above threshold."""
+    mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_add_token": True,
+        "number_of_parallel_jobs": 2,
+        "min_parallel_candidates": 1,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 10
+    mock_parallel.assert_not_called()
+    assert mock_filter_spn.call_count == 10
+
+
+def _worker_probe_legacy_augment(petri_matrix):
+    """Top-level helper for loky pickling: verifies worker guard via legacy SPNGenerate.augment_single_spn."""
+    from unittest.mock import patch as _patch
+    import SPNGenerate
+    from spn_datasets.generator import DataTransformation as DT
+
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_add_token": True,
+        "number_of_parallel_jobs": 2,
+        "min_parallel_candidates": 1,
+    }
+    with (
+        _patch("spn_datasets.generator.DataTransformation.Parallel") as mock_inner_parallel,
+        _patch("spn_datasets.generator.SPN.filter_spn") as mock_filter,
+    ):
+        mock_filter.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+        res = SPNGenerate.augment_single_spn({"petri_net": petri_matrix}, config)
+        return DT._is_worker_process(), mock_inner_parallel.call_count, len(res)
+
+
+def test_legacy_augment_single_spn_inside_loky_worker_avoids_nested_parallel(base_petri_matrix):
+    """Legacy SPNGenerate.augment_single_spn benefits from the worker-process guard inside loky workers."""
+    from joblib import Parallel, delayed
+
+    worker_results = Parallel(n_jobs=2, backend="loky")(
+        delayed(_worker_probe_legacy_augment)(base_petri_matrix) for _ in range(2)
+    )
+    for is_worker, inner_parallel_calls, num_variations in worker_results:
+        assert is_worker is True
+        assert inner_parallel_calls == 0
+        assert num_variations == 10
