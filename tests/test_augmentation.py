@@ -85,3 +85,60 @@ def test_augmentation_script_runs_successfully():
             # Check that some new samples were created. The exact number is non-deterministic.
             assert len(hf["dataset_samples"]) > 0, "No samples were generated in the output file."
             assert "augmentation_config" in hf.attrs, "Augmentation config missing from metadata."
+
+
+def test_augment_data_main_flat_parallelism_preserves_metadata_config():
+    """augment_data.main passes number_of_parallel_jobs=1 to workers and saves original config in metadata."""
+    from unittest.mock import patch
+    from spn_datasets.utils import augment_data
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_file = os.path.join(tmpdir, "test_dataset.hdf5")
+        output_file = os.path.join(tmpdir, "augmented_dataset.hdf5")
+        config_file = os.path.join(tmpdir, "aug_config.toml")
+
+        create_dummy_hdf5_dataset(input_file, num_samples=2)
+        config_data = {
+            "number_of_parallel_jobs": 4,
+            "min_parallel_candidates": 1,
+            "enable_add_edge": True,
+            "enable_delete_edge": True,
+            "enable_add_token": True,
+            "enable_rate_variations": False,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 2,
+            "marks_upper_limit": 100,
+        }
+        with open(config_file, "w") as f:
+            toml.dump(config_data, f)
+
+        outer_n_jobs = []
+
+        def fake_outer_parallel(n_jobs):
+            outer_n_jobs.append(n_jobs)
+
+            def runner(tasks):
+                return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+
+            return runner
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
+            ),
+            patch("spn_datasets.utils.augment_data.Parallel", side_effect=fake_outer_parallel),
+            patch("spn_datasets.generator.DataTransformation.Parallel") as mock_inner_parallel,
+            patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
+        ):
+            augment_data.main()
+
+        assert outer_n_jobs == [4]
+        mock_inner_parallel.assert_not_called()
+        assert os.path.exists(output_file)
+
+        with h5py.File(output_file, "r") as hf:
+            saved_config = json.loads(hf.attrs["augmentation_config"])
+            assert saved_config["number_of_parallel_jobs"] == 4
+            assert len(hf["dataset_samples"]) > 0
