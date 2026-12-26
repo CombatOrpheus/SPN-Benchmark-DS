@@ -140,12 +140,23 @@ def test_compute_state_equation_numba():
     scratch_data = np.empty((len(edges) * 2 + num_vertices) * 2, dtype=np.float64)
     scratch_indices = np.empty((len(edges) * 2 + num_vertices) * 2, dtype=np.int32)
 
-    num_nnz = _compute_state_equation_numba(num_vertices, edges, arc_transitions, lambda_values, scratch_nnz, scratch_indptr, scratch_cur, scratch_data, scratch_indices)
+    num_nnz = _compute_state_equation_numba(
+        num_vertices,
+        edges,
+        arc_transitions,
+        lambda_values,
+        scratch_nnz,
+        scratch_indptr,
+        scratch_cur,
+        scratch_data,
+        scratch_indices,
+    )
     data = scratch_data[:num_nnz]
     indices = scratch_indices[:num_nnz]
-    indptr = scratch_indptr[:num_vertices + 1]
+    indptr = scratch_indptr[: num_vertices + 1]
 
     from scipy.sparse import csr_array
+
     state_matrix = csr_array((data, indices, indptr), shape=(num_vertices, num_vertices)).toarray()
 
     expected_matrix = np.array([[2.0, 0.0], [1.0, 1.0]])
@@ -213,3 +224,246 @@ def test_compute_qualitative_properties_disconnected_reachability():
     # 2 cannot reach 0. So not reversible.
     assert props["is_reversible"] is False
     assert props["is_deadlock_free"] is True  # All nodes have outgoing edges.
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_large_full_rank_spn(n):
+    """Regression test: full-rank ergodic SPN systems at n=129, 256, 500 solve accurately and fast."""
+    import time
+
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    # Ergodic cycle with forward rate 2.0 and backward rate 1.0
+    forward_edges = np.column_stack((np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n))
+    backward_edges = np.column_stack(((np.arange(n, dtype=np.int32) + 1) % n, np.arange(n, dtype=np.int32)))
+    edges = np.vstack((forward_edges, backward_edges))
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+    lambda_values = np.array([2.0, 1.0], dtype=np.float64)
+
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+    assert A_sq.shape == (n, n)
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+    # Symmetric ring with uniform forward/backward rates has uniform steady-state 1/n
+    assert np.allclose(probs, np.full(n, 1.0 / n), atol=1e-3)
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_large_rank_deficient_spn(n):
+    """Regression test: rank-deficient SPN systems at n=129, 256, 500 solve cleanly with bounded latency."""
+    import time
+
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    mid = n // 2
+    # Two disconnected recurrent cycles (0..mid-1 and mid..n-1) => rank-deficient generator
+    # where state n-1 is non-absorbing so the dense SVD fallback path is exercised if Krylov stalls.
+    c1_src = np.arange(0, mid, dtype=np.int32)
+    c1_dst = (c1_src + 1) % mid
+    c2_src = np.arange(mid, n, dtype=np.int32)
+    c2_dst = mid + ((c2_src - mid + 1) % (n - mid))
+    edges = np.vstack((np.column_stack((c1_src, c1_dst)), np.column_stack((c2_src, c2_dst))))
+    arc_transitions = np.zeros(len(edges), dtype=np.int32)
+    lambda_values = np.array([3.0], dtype=np.float64)
+
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+    assert A_sq.shape == (n, n)
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("n", [129, 256, 500])
+def test_solve_for_steady_state_dense_in_csr_no_cliff(n):
+    """Regression test: medium dense-in-CSR matrices (129..500) avoid the n=129 latency cliff."""
+    import time
+    from scipy.sparse import csr_array
+
+    rng = np.random.default_rng(123 + n)
+    A_sq = csr_array(rng.random((n, n)))
+    b_sq = np.zeros(n, dtype=np.float64)
+    b_sq[-1] = 1.0
+
+    t0 = time.perf_counter()
+    probs = solve_for_steady_state(A_sq, b_sq)
+    elapsed = time.perf_counter() - t0
+
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert elapsed < 0.5
+
+
+def test_solve_for_steady_state_above_512_sparse_and_inconsistent():
+    """Test sparse n > 512 Krylov path and inconsistent n=129 system returning None."""
+    from scipy.sparse import csr_array
+
+    n = 600
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    edges = np.vstack(
+        (
+            np.column_stack((np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n)),
+            np.column_stack(((np.arange(n, dtype=np.int32) + 1) % n, np.arange(n, dtype=np.int32))),
+        )
+    )
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+    lambda_values = np.array([2.0, 1.0], dtype=np.float64)
+    A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+
+    probs = solve_for_steady_state(A_sq, b_sq)
+    assert probs is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(np.sum(probs), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_sq @ probs - b_sq) < 1e-3
+
+    # Inconsistent 129x129 zero matrix must return None
+    zero_mat = csr_array((129, 129), dtype=np.float64)
+    b_inconsistent = np.ones(129, dtype=np.float64)
+    assert solve_for_steady_state(zero_mat, b_inconsistent) is None
+
+
+def test_run_sgn_task_dense_fast_path_matches_csr_normal_graph():
+    """Dense fast path matches baseline CSR assembly and solve for normal small graphs."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 0], [1, 0], [2, 1]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2, 3, 4, 1], dtype=np.int32)
+    rates = np.array([2.5, 1.5, 3.0, 4.0, 0.5], dtype=np.float64)
+
+    probs_dense, density_dense, avg_dense, success = _run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert success is True
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+    density_csr, avg_csr = compute_average_markings(vertices, probs_csr)
+
+    assert np.allclose(probs_dense, probs_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(density_dense, density_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(avg_dense, avg_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_dense_fast_path_duplicate_edges_and_self_loops():
+    """Dense fast path merges duplicate edges and self-loops identically to CSR sum_duplicates."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[2, 0], [1, 1], [0, 2]], dtype=np.int32)
+    # Duplicate edges (0 -> 1) and (1 -> 2) with different transitions, plus a self-loop (1 -> 1)
+    edges = np.array(
+        [[0, 1], [0, 1], [1, 2], [1, 2], [2, 0], [1, 1]],
+        dtype=np.int32,
+    )
+    arc_transitions = np.array([0, 1, 2, 0, 3, 1], dtype=np.int32)
+    rates = np.array([1.2, 3.4, 2.1, 5.0], dtype=np.float64)
+
+    probs_dense, _, _, success = _run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert success is True
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+
+    assert np.allclose(probs_dense, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_singular_system_triggers_sparse_fallback():
+    """Singular small systems fall back from dense np.linalg.solve to compute_state_equation + solve_for_steady_state."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    # Disconnected two-component Markov chain (0 <-> 1 and 2 <-> 3) has a singular steady-state matrix.
+    vertices = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 0], [2, 3], [3, 2]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 0, 1], dtype=np.int32)
+    rates = np.array([2.0, 3.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 1
+
+    if probs_csr is None:
+        assert success is False
+        assert probs_task is None
+    else:
+        assert success is True
+        assert np.allclose(probs_task, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_large_system_uses_sparse_path():
+    """Systems with N > 128 bypass the dense fast path and match baseline CSR results."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    n = 135
+    vertices = np.column_stack([np.arange(n, dtype=np.int32), np.arange(n, 0, -1, dtype=np.int32)])
+    # Simple ergodic ring 0 -> 1 -> ... -> n-1 -> 0
+    edges = np.column_stack([np.arange(n, dtype=np.int32), (np.arange(n, dtype=np.int32) + 1) % n])
+    arc_transitions = np.zeros(n, dtype=np.int32)
+    rates = np.array([2.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_csr = solve_for_steady_state(A_csr, b_csr)
+    assert probs_csr is not None
+
+    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+        probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_compute.call_count == 1
+
+    assert success is True
+    assert np.allclose(probs_task, probs_csr, atol=1e-12, rtol=0.0)
+
+
+def test_run_sgn_task_bypasses_compute_state_equation_for_small_graphs():
+    """Regression guard: _run_sgn_task does not call compute_state_equation when N <= 128 and dense solve succeeds."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    vertices = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1, 2], dtype=np.int32)
+    rates = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    with patch.object(SPN, "compute_state_equation", side_effect=AssertionError("CSR path should not be called")):
+        probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+    assert success is True
+    assert probs is not None
+    assert density is not None
+    assert avg is not None
+    assert np.isclose(probs.sum(), 1.0)
+
+
+def test_run_sgn_task_dense_returns_independent_arrays():
+    """Consecutive dense solves in the same thread must not mutate earlier returned probability arrays."""
+    from spn_datasets.generator.SPN import _run_sgn_task
+
+    vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+    edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+    arc_transitions = np.array([0, 1], dtype=np.int32)
+
+    probs1, _, _, ok1 = _run_sgn_task(vertices, edges, arc_transitions, np.array([1.0, 3.0]))
+    probs1_copy = probs1.copy()
+    probs2, _, _, ok2 = _run_sgn_task(vertices, edges, arc_transitions, np.array([3.0, 1.0]))
+
+    assert ok1 and ok2
+    assert np.allclose(probs1, probs1_copy, atol=0.0, rtol=0.0)
+    assert not np.allclose(probs1, probs2)

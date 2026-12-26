@@ -3,9 +3,20 @@ This module provides functions for augmenting Petri net data by generating
 variations of a given Petri net structure and its firing rates.
 """
 
+import multiprocessing
 import numpy as np
 from joblib import Parallel, delayed
 from spn_datasets.generator import SPN
+
+DEFAULT_MIN_PARALLEL_CANDIDATES = 200
+
+
+def _is_worker_process() -> bool:
+    """Returns True when executing inside a multiprocessing or joblib worker process."""
+    if multiprocessing.parent_process() is not None:
+        return True
+    current_proc = multiprocessing.current_process()
+    return bool(current_proc.daemon or current_proc.name != "MainProcess")
 
 
 def _generate_candidate_matrices(base_petri_matrix, config, max_candidates=None):
@@ -112,8 +123,11 @@ def _generate_rate_variations(base_variation, num_variations):
                 "spn_steadypro": s_probs,
                 "spn_markdens": m_dens,
                 "spn_allmus": avg_marks,
-                "spn_mu": avg_marks.sum(),
+                "spn_mu": float(avg_marks.sum()),
             }
+            for prop_key in ("is_deadlock_free", "is_reversible", "is_safe", "max_tokens"):
+                if prop_key in base_variation:
+                    new_result[prop_key] = base_variation[prop_key]
             rate_variations.append(new_result)
     return rate_variations
 
@@ -135,8 +149,13 @@ def generate_petri_net_variations(petri_matrix, config):
     base_petri_matrix = np.asarray(petri_matrix)
     max_candidates = config.get("max_candidates_per_structure", 50)
     candidate_matrices = _generate_candidate_matrices(base_petri_matrix, config, max_candidates)
+    if not candidate_matrices:
+        return []
 
     parallel_jobs = config.get("number_of_parallel_jobs", 1)
+    min_parallel_candidates = config.get("min_parallel_candidates", DEFAULT_MIN_PARALLEL_CANDIDATES)
+    if min_parallel_candidates is None:
+        min_parallel_candidates = DEFAULT_MIN_PARALLEL_CANDIDATES
     place_bound = config.get("place_upper_bound", 10)
     marks_lower = config.get("marks_lower_limit", 4)
     marks_upper = config.get("marks_upper_limit", 500)
@@ -145,7 +164,8 @@ def generate_petri_net_variations(petri_matrix, config):
 
     all_augmented_data = []
 
-    if parallel_jobs == 1:
+    use_sequential = parallel_jobs == 1 or len(candidate_matrices) < min_parallel_candidates or _is_worker_process()
+    if use_sequential:
         # Bolt Optimization: Avoid Joblib overhead for sequential execution and stop
         # evaluating candidates/rates as soon as maximum_transformations_per_sample is met.
         for matrix in candidate_matrices:
