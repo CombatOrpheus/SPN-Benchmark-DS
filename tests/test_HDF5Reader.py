@@ -436,3 +436,81 @@ def test_multidim_unpacked_dataset_not_preloaded(tmp_path):
             expected = {"scalar_col": scalar_vals[i], "matrix_col": matrix_vals[i]}
             _assert_samples_equal(iter_samples[i], expected)
             _assert_samples_equal(reader.get_sample(i), expected)
+
+
+def test_shape_tuples_lazily_materialized(packed_hdf5_path):
+    path, _ = packed_hdf5_path
+    reader = SPNDataReader(path, batch_size=4)
+    assert reader._shape_tuples_cache is None
+    assert reader._shape_tuples is None
+
+    with reader:
+        # Entering context manager must not eagerly build shape tuples
+        assert reader._shape_tuples_cache is None
+        assert reader._shapes["spn_steadypro"].shape == (15, 1)
+        assert reader._shapes["petri_net"].shape == (15, 2)
+
+        # Random access via get_sample must not trigger _shape_tuples construction
+        sample0 = reader.get_sample(0)
+        sample14 = reader.get_sample(14)
+        assert sample0["petri_net"].shape == tuple(reader._shapes["petri_net"][0])
+        assert sample14["spn_steadypro"].shape == tuple(reader._shapes["spn_steadypro"][14])
+        assert reader._shape_tuples_cache is None
+
+        # Full iteration must not trigger _shape_tuples construction
+        iter_samples = list(reader)
+        assert len(iter_samples) == 15
+        assert reader._shape_tuples_cache is None
+
+        # Accessing _shape_tuples populates and caches the dict
+        tuples = reader._shape_tuples
+        assert reader._shape_tuples_cache is tuples
+        assert reader._shape_tuples is tuples
+        assert set(tuples.keys()) == {"petri_net", "spn_steadypro"}
+        for key, shape_arr in reader._shapes.items():
+            assert tuples[key] == [tuple(int(x) for x in row) for row in shape_arr]
+            assert all(isinstance(t, tuple) and all(type(dim) is int for dim in t) for t in tuples[key])
+
+    # Exiting clears the lazy cache and returns None
+    assert reader._shape_tuples_cache is None
+    assert reader._shape_tuples is None
+
+
+def test_non_context_manager_iter_lazy_shapes_and_edge_cases(tmp_path):
+    # Empty dataset outside context manager
+    empty_path = tmp_path / "empty_noctx.hdf5"
+    with h5py.File(empty_path, "w"):
+        pass
+
+    empty_reader = SPNDataReader(empty_path)
+    assert list(empty_reader) == []
+    assert empty_reader._shape_tuples_cache is None
+
+    # 0-element 2D arrays and 1D packed arrays (N, 1) outside and inside context manager
+    edge_path = tmp_path / "edge_shapes.hdf5"
+    edge_samples = [
+        {"mat": np.zeros((0, 2), dtype=np.float32), "vec": np.array([1.0, 2.0], dtype=np.float64)},
+        {"mat": np.ones((2, 2), dtype=np.float32), "vec": np.zeros((0,), dtype=np.float64)},
+        {"mat": np.zeros((0, 2), dtype=np.float32), "vec": np.array([3.5], dtype=np.float64)},
+    ]
+    with h5py.File(edge_path, "w") as hf:
+        write_packed_hdf5(hf, edge_samples)
+
+    reader = SPNDataReader(edge_path, batch_size=2)
+    got_noctx = list(reader)
+    assert reader._shape_tuples_cache is None
+    assert len(got_noctx) == len(edge_samples)
+    for actual, expected in zip(got_noctx, edge_samples):
+        _assert_samples_equal(actual, expected)
+
+    with reader:
+        assert reader._shapes["vec"].shape == (3, 1)
+        assert reader._shape_tuples_cache is None
+        got_ctx = list(reader)
+        assert reader._shape_tuples_cache is None
+        for i, expected in enumerate(edge_samples):
+            _assert_samples_equal(got_ctx[i], expected)
+            _assert_samples_equal(reader.get_sample(i), expected)
+        assert reader._shape_tuples_cache is None
+        assert reader._shape_tuples["vec"] == [(2,), (0,), (1,)]
+        assert reader._shape_tuples["mat"] == [(0, 2), (2, 2), (0, 2)]
