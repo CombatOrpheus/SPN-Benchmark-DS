@@ -1048,7 +1048,11 @@ def _permute_petri_net(petri_matrix: np.ndarray) -> np.ndarray:
 
 @numba.jit(nopython=True, cache=True)
 def _gcd_int64(a: int, b: int) -> int:
-    """Computes GCD of two non-negative int64 integers."""
+    """Computes GCD of two int64 integers using absolute values."""
+    if a < 0:
+        a = -a
+    if b < 0:
+        b = -b
     while b != 0:
         a, b = b, a % b
     return a
@@ -1056,15 +1060,95 @@ def _gcd_int64(a: int, b: int) -> int:
 
 @numba.jit(nopython=True, cache=True)
 def _normalize_p_inv_inplace(p_inv, cur_p: int):
-    """Normalizes p_inv[:cur_p] in-place by its GCD."""
-    g = p_inv[0]
-    for i in range(1, cur_p):
-        g = _gcd_int64(g, p_inv[i])
-        if g == 1:
-            return
+    """Normalizes p_inv[:cur_p] in-place by its positive GCD."""
+    g = np.int64(0)
+    for i in range(cur_p):
+        v = p_inv[i]
+        if v < 0:
+            v = -v
+        if v > 0:
+            g = v if g == 0 else _gcd_int64(g, v)
+            if g == 1:
+                return
     if g > 1:
         for i in range(cur_p):
             p_inv[i] //= g
+
+
+@numba.jit(nopython=True, cache=True)
+def _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p: int, cur_t: int) -> int:
+    """Applies a parallel_place refinement in-place without overflowing int64 p_inv."""
+    half_int64_max = np.int64(4611686018427387903)
+    p = np.random.randint(0, cur_p)
+
+    # Fast path: when p_inv[p] is even and >= 2, halving avoids doubling all other entries
+    if p_inv[p] >= 2 and p_inv[p] % 2 == 0:
+        half_w = p_inv[p] // 2
+        p_new = cur_p
+        for t in range(cur_t):
+            pre[p_new, t] = pre[p, t]
+            post[p_new, t] = post[p, t]
+        m0[p_new] = m0[p]
+        p_inv[p] = half_w
+        p_inv[p_new] = half_w
+        cur_p += 1
+        _normalize_p_inv_inplace(p_inv, cur_p)
+        return cur_p
+
+    would_overflow = False
+    for i in range(cur_p):
+        if p_inv[i] > half_int64_max:
+            would_overflow = True
+            break
+
+    if not would_overflow:
+        p_new = cur_p
+        for t in range(cur_t):
+            pre[p_new, t] = pre[p, t]
+            post[p_new, t] = post[p, t]
+        m0[p_new] = m0[p]
+        half_w = p_inv[p]
+        for i in range(cur_p):
+            p_inv[i] *= 2
+        p_inv[p] = half_w
+        p_inv[p_new] = half_w
+        cur_p += 1
+        _normalize_p_inv_inplace(p_inv, cur_p)
+        return cur_p
+
+    # Doubling would overflow: select an even-weight place >= 2, or any place >= 2
+    start = np.random.randint(0, cur_p)
+    chosen_p = -1
+    for offset in range(cur_p):
+        cand = (start + offset) % cur_p
+        if p_inv[cand] >= 2 and p_inv[cand] % 2 == 0:
+            chosen_p = cand
+            break
+    if chosen_p == -1:
+        for offset in range(cur_p):
+            cand = (start + offset) % cur_p
+            if p_inv[cand] >= 2:
+                chosen_p = cand
+                break
+
+    if chosen_p != -1:
+        p = chosen_p
+    p_new = cur_p
+    for t in range(cur_t):
+        pre[p_new, t] = pre[p, t]
+        post[p_new, t] = post[p, t]
+    m0[p_new] = m0[p]
+    old_w = p_inv[p]
+    if old_w >= 2:
+        w1 = old_w // 2
+        w2 = old_w - w1
+        p_inv[p] = w1
+        p_inv[p_new] = w2
+    else:
+        p_inv[p_new] = old_w
+    cur_p += 1
+    _normalize_p_inv_inplace(p_inv, cur_p)
+    return cur_p
 
 
 @numba.jit(nopython=True, cache=True)
@@ -1105,6 +1189,9 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
     # 6: parallel_transition (0, +1)
     rule_ids = np.empty(7, dtype=np.int32)
     rule_weights = np.empty(7, dtype=np.float64)
+
+    int64_max = np.int64(9223372036854775807)
+    half_int64_max = np.int64(4611686018427387903)
 
     while cur_p < num_places or cur_t < num_transitions:
         rem_p = num_places - cur_p
@@ -1187,13 +1274,27 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
         elif chosen == 1:
             # series_transition: t -> p_new -> t_new
             t = np.random.randint(0, cur_t)
+            new_w = np.int64(0)
+            w_overflow = False
+            for p in range(cur_p):
+                val = np.int64(post[p, t])
+                if val != 0:
+                    wp = p_inv[p]
+                    if wp <= 0 or wp > int64_max // val:
+                        w_overflow = True
+                        break
+                    term = wp * val
+                    if new_w > int64_max - term:
+                        w_overflow = True
+                        break
+                    new_w += term
+            if w_overflow or new_w <= 0:
+                continue
             p_new = cur_p
             t_new = cur_t
-            new_w = np.int64(0)
             for p in range(cur_p):
                 val = post[p, t]
                 if val != 0:
-                    new_w += p_inv[p] * val
                     post[p, t_new] = val
                     post[p, t] = 0
             post[p_new, t] = 1
@@ -1205,24 +1306,54 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
         elif chosen == 2:
             # parallel_branch: t -> {p_a, p_b} -> t_join
             t = np.random.randint(0, cur_t)
+            branch_w = np.int64(0)
+            w_overflow = False
+            for p in range(cur_p):
+                val = np.int64(post[p, t])
+                if val != 0:
+                    wp = p_inv[p]
+                    if wp <= 0 or wp > int64_max // val:
+                        w_overflow = True
+                        break
+                    term = wp * val
+                    if branch_w > int64_max - term:
+                        w_overflow = True
+                        break
+                    branch_w += term
+            if w_overflow or branch_w <= 0:
+                continue
+
+            need_double = branch_w % 2 != 0
+            if need_double:
+                would_overflow = False
+                for p in range(cur_p):
+                    if p_inv[p] > half_int64_max:
+                        would_overflow = True
+                        break
+                if would_overflow:
+                    continue
+
             p_a = cur_p
             p_b = cur_p + 1
             t_join = cur_t
-            branch_w = np.int64(0)
             for p in range(cur_p):
                 val = post[p, t]
                 if val != 0:
-                    branch_w += p_inv[p] * val
                     post[p, t_join] = val
                     post[p, t] = 0
             post[p_a, t] = 1
             post[p_b, t] = 1
             pre[p_a, t_join] = 1
             pre[p_b, t_join] = 1
-            for p in range(cur_p):
-                p_inv[p] *= 2
-            p_inv[p_a] = branch_w
-            p_inv[p_b] = branch_w
+            if need_double:
+                for p in range(cur_p):
+                    p_inv[p] *= 2
+                p_inv[p_a] = branch_w
+                p_inv[p_b] = branch_w
+            else:
+                half_bw = branch_w // 2
+                p_inv[p_a] = half_bw
+                p_inv[p_b] = half_bw
             cur_p += 2
             cur_t += 1
             fork_joins_used += 1
@@ -1245,60 +1376,106 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
         elif chosen == 4:
             # resource_cycle: attach bounded complementary resource place
             total_w = np.int64(0)
+            total_w_overflow = False
             for p in range(cur_p):
-                total_w += p_inv[p] * m0[p]
+                mp = np.int64(m0[p])
+                if mp > 0:
+                    wp = p_inv[p]
+                    if wp <= 0 or wp > int64_max // mp:
+                        total_w_overflow = True
+                        break
+                    term = wp * mp
+                    if total_w > int64_max - term:
+                        total_w_overflow = True
+                        break
+                    total_w += term
 
-            # Build pure 1-in/1-out adjacency
-            for p in range(cur_p):
-                adj_count[p] = 0
-            for t in range(cur_t):
-                pre_sum = 0
-                post_sum = 0
-                u = -1
-                v = -1
-                for p in range(cur_p):
-                    if pre[p, t] != 0:
-                        pre_sum += pre[p, t]
-                        u = p
-                    if post[p, t] != 0:
-                        post_sum += post[p, t]
-                        v = p
-                if pre_sum == 1 and post_sum == 1 and u != v:
-                    # Avoid duplicate neighbor entries
-                    exists = False
-                    for k in range(adj_count[u]):
-                        if adj_dst[u, k] == v:
-                            exists = True
-                            break
-                    if not exists:
-                        adj_dst[u, adj_count[u]] = v
-                        adj_count[u] += 1
-
-            # Try random starting places for a 2-place region first, then 1-place region
             found = False
             sub_len = 0
             sub0 = -1
             sub1 = -1
             chosen_cap = 0
 
-            p_order = np.random.permutation(cur_p)
-            if cur_p >= 3:
-                for idx in range(cur_p):
-                    p0 = p_order[idx]
-                    for k in range(adj_count[p0]):
-                        p1 = adj_dst[p0, k]
-                        if p1 == p0:
+            if not total_w_overflow:
+                # Build pure 1-in/1-out adjacency
+                for p in range(cur_p):
+                    adj_count[p] = 0
+                for t in range(cur_t):
+                    pre_sum = 0
+                    post_sum = 0
+                    u = -1
+                    v = -1
+                    for p in range(cur_p):
+                        if pre[p, t] != 0:
+                            pre_sum += pre[p, t]
+                            u = p
+                        if post[p, t] != 0:
+                            post_sum += post[p, t]
+                            v = p
+                    if pre_sum == 1 and post_sum == 1 and u != v:
+                        # Avoid duplicate neighbor entries
+                        exists = False
+                        for k in range(adj_count[u]):
+                            if adj_dst[u, k] == v:
+                                exists = True
+                                break
+                        if not exists:
+                            adj_dst[u, adj_count[u]] = v
+                            adj_count[u] += 1
+
+                # Try random starting places for a 2-place region first, then 1-place region
+                p_order = np.random.permutation(cur_p)
+                if cur_p >= 3:
+                    for idx in range(cur_p):
+                        p0 = p_order[idx]
+                        for k in range(adj_count[p0]):
+                            p1 = adj_dst[p0, k]
+                            if p1 == p0:
+                                continue
+                            min_w = p_inv[p0] if p_inv[p0] < p_inv[p1] else p_inv[p1]
+                            if min_w <= 0 or p_inv[p0] >= int64_max or p_inv[p1] >= int64_max:
+                                continue
+                            cap = total_w // min_w
+                            init_s = m0[p0] + m0[p1]
+                            if cap < init_s or cap > 3:
+                                continue
+                            ok = True
+                            has_pos = False
+                            has_neg = False
+                            for t in range(cur_t):
+                                d = (post[p0, t] - pre[p0, t]) + (post[p1, t] - pre[p1, t])
+                                delta[t] = d
+                                if d > 1 or d < -1:
+                                    ok = False
+                                    break
+                                if d == 1:
+                                    has_pos = True
+                                elif d == -1:
+                                    has_neg = True
+                            if ok and has_pos and has_neg:
+                                found = True
+                                sub_len = 2
+                                sub0 = p0
+                                sub1 = p1
+                                chosen_cap = int(cap)
+                                break
+                        if found:
+                            break
+
+                if not found and cur_p >= 2:
+                    for idx in range(cur_p):
+                        p0 = p_order[idx]
+                        if p_inv[p0] <= 0 or p_inv[p0] >= int64_max:
                             continue
-                        min_w = p_inv[p0] if p_inv[p0] < p_inv[p1] else p_inv[p1]
-                        cap = total_w // min_w
-                        init_s = m0[p0] + m0[p1]
+                        cap = total_w // p_inv[p0]
+                        init_s = m0[p0]
                         if cap < init_s or cap > 3:
                             continue
                         ok = True
                         has_pos = False
                         has_neg = False
                         for t in range(cur_t):
-                            d = (post[p0, t] - pre[p0, t]) + (post[p1, t] - pre[p1, t])
+                            d = post[p0, t] - pre[p0, t]
                             delta[t] = d
                             if d > 1 or d < -1:
                                 ok = False
@@ -1309,40 +1486,10 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
                                 has_neg = True
                         if ok and has_pos and has_neg:
                             found = True
-                            sub_len = 2
+                            sub_len = 1
                             sub0 = p0
-                            sub1 = p1
                             chosen_cap = int(cap)
                             break
-                    if found:
-                        break
-
-            if not found and cur_p >= 2:
-                for idx in range(cur_p):
-                    p0 = p_order[idx]
-                    cap = total_w // p_inv[p0]
-                    init_s = m0[p0]
-                    if cap < init_s or cap > 3:
-                        continue
-                    ok = True
-                    has_pos = False
-                    has_neg = False
-                    for t in range(cur_t):
-                        d = post[p0, t] - pre[p0, t]
-                        delta[t] = d
-                        if d > 1 or d < -1:
-                            ok = False
-                            break
-                        if d == 1:
-                            has_pos = True
-                        elif d == -1:
-                            has_neg = True
-                    if ok and has_pos and has_neg:
-                        found = True
-                        sub_len = 1
-                        sub0 = p0
-                        chosen_cap = int(cap)
-                        break
 
             if found:
                 p_res = cur_p
@@ -1361,35 +1508,11 @@ def _generate_modular_petri_net_core(num_places: int, num_transitions: int, max_
                 _normalize_p_inv_inplace(p_inv, cur_p)
             else:
                 # Fallback to parallel_place
-                p = np.random.randint(0, cur_p)
-                p_new = cur_p
-                for t in range(cur_t):
-                    pre[p_new, t] = pre[p, t]
-                    post[p_new, t] = post[p, t]
-                m0[p_new] = m0[p]
-                half_w = p_inv[p]
-                for i in range(cur_p):
-                    p_inv[i] *= 2
-                p_inv[p] = half_w
-                p_inv[p_new] = half_w
-                cur_p += 1
-                _normalize_p_inv_inplace(p_inv, cur_p)
+                cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t)
 
         elif chosen == 5:
             # parallel_place
-            p = np.random.randint(0, cur_p)
-            p_new = cur_p
-            for t in range(cur_t):
-                pre[p_new, t] = pre[p, t]
-                post[p_new, t] = post[p, t]
-            m0[p_new] = m0[p]
-            half_w = p_inv[p]
-            for i in range(cur_p):
-                p_inv[i] *= 2
-            p_inv[p] = half_w
-            p_inv[p_new] = half_w
-            cur_p += 1
-            _normalize_p_inv_inplace(p_inv, cur_p)
+            cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t)
 
         else:
             # parallel_transition: prefer non-duplicate pure S-path bypass/retry

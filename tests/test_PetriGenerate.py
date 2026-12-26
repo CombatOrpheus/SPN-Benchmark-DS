@@ -20,6 +20,9 @@ from spn_datasets.generator.PetriGenerate import (
     refine_parallel_place,
     refine_resource_cycle,
     generate_modular_petri_net,
+    _gcd_int64,
+    _normalize_p_inv_inplace,
+    _apply_parallel_place_inplace,
 )
 from spn_datasets.generator.SPN import is_connected
 
@@ -335,3 +338,72 @@ def test_generate_modular_petri_net_structural_diversity():
 
     assert len(signatures) >= 5
     assert len(marking_counts) >= 4
+
+
+def test_gcd_int64_and_normalize_p_inv_negative_safe():
+    """Verify _gcd_int64 handles negative values and _normalize_p_inv_inplace divides by positive GCD."""
+    assert _gcd_int64(-12, 18) == 6
+    assert _gcd_int64(12, -18) == 6
+    assert _gcd_int64(-12, -18) == 6
+    assert _gcd_int64(0, -8) == 8
+    assert _gcd_int64(0, 0) == 0
+
+    p_inv = np.array([12, 18, 24, 0], dtype=np.int64)
+    _normalize_p_inv_inplace(p_inv, 3)
+    assert np.array_equal(p_inv[:3], np.array([2, 3, 4], dtype=np.int64))
+
+    p_inv_neg = np.array([-12, 18, -24], dtype=np.int64)
+    _normalize_p_inv_inplace(p_inv_neg, 3)
+    assert np.array_equal(p_inv_neg, np.array([-2, 3, -4], dtype=np.int64))
+
+
+def test_apply_parallel_place_inplace_near_int64_max():
+    """Verify _apply_parallel_place_inplace avoids int64 overflow and preserves P-invariant."""
+    half_max = np.int64(4611686018427387903)
+    # Build a 3-place, 1-transition net: p0 -> t0 -> p1 (with p2 self-loop)
+    # Use all-odd weights exceeding half_int64_max to force the overflow-avoidance path.
+    pre = np.zeros((4, 1), dtype=np.int32)
+    post = np.zeros((4, 1), dtype=np.int32)
+    m0 = np.array([1, 0, 1, 0], dtype=np.int32)
+    pre[0, 0] = 1
+    post[1, 0] = 1
+    pre[2, 0] = 1
+    post[2, 0] = 1
+
+    # All-odd weights where p_inv[0] == p_inv[1] > half_int64_max
+    w_big = half_max + np.int64(2)  # odd: 4611686018427387905
+    p_inv = np.array([w_big, w_big, np.int64(1), np.int64(0)], dtype=np.int64)
+
+    cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, 3, 1)
+    assert cur_p == 4
+    assert np.all(p_inv[:4] > 0)
+    # Verify exact P-invariant y^T (Post - Pre) == 0 using arbitrary-precision Python ints
+    incidence = (post[:4, :1] - pre[:4, :1]).astype(object)
+    y = [int(v) for v in p_inv[:4]]
+    assert sum(y[i] * int(incidence[i, 0]) for i in range(4)) == 0
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (1500, 15),
+        (3000, 30),
+    ],
+)
+def test_generate_modular_petri_net_large_skewed_no_overflow(num_places, num_transitions):
+    """Regression test: large skewed dimensions must not raise ZeroDivisionError or corrupt matrices."""
+    net = generate_modular_petri_net(num_places, num_transitions)
+    assert net.shape == (num_places, 2 * num_transitions + 1)
+    assert net.dtype == np.int32
+
+    pre = net[:, :num_transitions]
+    post = net[:, num_transitions : 2 * num_transitions]
+    m0 = net[:, -1]
+
+    assert np.all(pre >= 0)
+    assert np.all(post >= 0)
+    assert np.all(m0 >= 0)
+    assert np.sum(m0) > 0
+    assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
+    assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
+    assert SPN.is_connected(net)
