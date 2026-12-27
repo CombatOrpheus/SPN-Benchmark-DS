@@ -1,4 +1,6 @@
+import base64
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import tempfile
@@ -6,6 +8,7 @@ import sys
 import h5py
 import numpy as np
 import pandas as pd
+from PIL import Image
 import json
 
 
@@ -590,3 +593,138 @@ def test_generate_html_report_legacy_string_input_and_escaping(tmp_path):
     assert "Summary with &lt;b&gt;html&lt;/b&gt;" in structured_content
     assert "Metric &lt;A&gt;" in structured_content
     assert "1 &amp; &quot;2&quot;" in structured_content
+
+
+def _relative_luminance(rgb):
+    """Computes WCAG 2.2 relative luminance for an 8-bit RGB tuple."""
+    channels = []
+    for channel in rgb:
+        srgb = channel / 255.0
+        channels.append(srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio_on_white(rgb):
+    """Computes WCAG 2.2 contrast ratio of an 8-bit RGB tuple against #ffffff."""
+    return (1.0 + 0.05) / (_relative_luminance(rgb) + 0.05)
+
+
+def _hex_to_rgb(hex_color):
+    """Converts a #rrggbb hex string to an 8-bit RGB tuple."""
+    hex_str = hex_color.lstrip("#")
+    return tuple(int(hex_str[i : i + 2], 16) for i in (0, 2, 4))
+
+
+def _decode_data_uri_rgb(data_uri):
+    """Decodes a base64 PNG data URI into an HxWx3 uint8 RGB numpy array."""
+    assert data_uri.startswith("data:image/png;base64,")
+    raw_png = base64.b64decode(data_uri.split(",", 1)[1])
+    return np.array(Image.open(BytesIO(raw_png)).convert("RGB"))
+
+
+def _extract_chromatic_interior_colors(rgb_image):
+    """Returns unique chromatic RGB colors from interior pixels (excluding 1px anti-aliased edges)."""
+    center = rgb_image[1:-1, 1:-1]
+    is_interior = (
+        np.all(center == rgb_image[:-2, 1:-1], axis=-1)
+        & np.all(center == rgb_image[2:, 1:-1], axis=-1)
+        & np.all(center == rgb_image[1:-1, :-2], axis=-1)
+        & np.all(center == rgb_image[1:-1, 2:], axis=-1)
+    )
+    interior_pixels = center[is_interior]
+    chroma = interior_pixels.max(axis=1).astype(int) - interior_pixels.min(axis=1).astype(int)
+    chromatic_pixels = interior_pixels[chroma > 15]
+    if len(chromatic_pixels) == 0:
+        return []
+    return [tuple(int(c) for c in color) for color in np.unique(chromatic_pixels, axis=0)]
+
+
+def test_high_contrast_viridis_cmap_stops_meet_wcag_aa():
+    """Verifies every stop in the truncated viridis colormap achieves at least 3.0:1 contrast on white."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    cmap = gen_stats._build_high_contrast_viridis_cmap()
+    for stop in np.linspace(0.0, 1.0, 256):
+        r, g, b, _ = cmap(stop)
+        rgb = (round(r * 255), round(g * 255), round(b * 255))
+        ratio = _contrast_ratio_on_white(rgb)
+        assert ratio >= 3.0, f"Colormap stop {stop:.3f} rendered {rgb} with contrast {ratio:.2f}:1 (< 3.0:1)."
+
+
+def test_report_charts_meet_wcag_non_text_contrast(tmp_path):
+    """Decodes all four embedded PNG charts from a generated HTML report and verifies >= 3.0:1 WCAG contrast."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    rng = np.random.default_rng(12345)
+    stats_df = pd.DataFrame(
+        {
+            "places": rng.integers(5, 16, size=30),
+            "transitions": rng.integers(4, 14, size=30),
+            "states": rng.integers(10, 200, size=30),
+        }
+    )
+
+    plots = gen_stats.generate_plots(stats_df)
+    config_html = gen_stats.create_config_table({"number_of_samples_to_generate": 30})
+    report_path = tmp_path / "contrast_report.html"
+    gen_stats.generate_html_report(plots, config_html, report_path)
+
+    parser = _ReportHTMLParser()
+    parser.feed(report_path.read_text(encoding="utf-8"))
+    assert len(parser.images) == 4
+
+    bar_fill_rgb = _hex_to_rgb(gen_stats.CHART_HIST_FILL_COLOR)
+    bar_edge_rgb = _hex_to_rgb(gen_stats.CHART_HIST_EDGE_COLOR)
+    kde_line_rgb = _hex_to_rgb(gen_stats.CHART_KDE_LINE_COLOR)
+    marker_edge_rgb = _hex_to_rgb(gen_stats.CHART_MARKER_EDGE_COLOR)
+
+    for expected_rgb in (bar_fill_rgb, bar_edge_rgb, kde_line_rgb, marker_edge_rgb):
+        assert _contrast_ratio_on_white(expected_rgb) >= 3.0
+
+    # First three charts are histograms; fourth chart is the scatter plot.
+    for img_idx in range(3):
+        rgb_image = _decode_data_uri_rgb(parser.images[img_idx]["src"])
+        flat_pixels = rgb_image.reshape(-1, 3)
+
+        assert np.any(np.all(flat_pixels == bar_fill_rgb, axis=1)), f"Histogram {img_idx} missing opaque bar fill."
+        assert np.any(np.all(flat_pixels == bar_edge_rgb, axis=1)), f"Histogram {img_idx} missing dark bar edge."
+        assert np.any(np.all(flat_pixels == kde_line_rgb, axis=1)), f"Histogram {img_idx} missing dark KDE line."
+
+        interior_colors = _extract_chromatic_interior_colors(rgb_image)
+        assert interior_colors, f"Histogram {img_idx} had no sampled chromatic interior colors."
+        for rgb in interior_colors:
+            ratio = _contrast_ratio_on_white(rgb)
+            assert ratio >= 3.0, f"Histogram {img_idx} color {rgb} contrast {ratio:.2f}:1 is below 3.0:1."
+
+    scatter_rgb = _decode_data_uri_rgb(parser.images[3]["src"])
+    flat_scatter = scatter_rgb.reshape(-1, 3)
+    assert np.any(np.all(flat_scatter == marker_edge_rgb, axis=1)), "Scatter plot missing dark marker outlines."
+
+    scatter_interior_colors = _extract_chromatic_interior_colors(scatter_rgb)
+    assert scatter_interior_colors, "Scatter plot had no sampled chromatic marker colors."
+    for rgb in scatter_interior_colors:
+        ratio = _contrast_ratio_on_white(rgb)
+        assert ratio >= 3.0, f"Scatter plot marker/legend color {rgb} contrast {ratio:.2f}:1 is below 3.0:1."
+
+
+def test_scatter_chart_contrast_with_constant_states():
+    """Verifies constant-states scatter plots still render markers and outlines at >= 3.0:1 contrast."""
+    from spn_datasets.utils import generate_statistics as gen_stats
+
+    stats_df = pd.DataFrame(
+        {
+            "places": [5, 7, 9, 11],
+            "transitions": [3, 5, 7, 9],
+            "states": [25, 25, 25, 25],
+        }
+    )
+    plots = gen_stats.generate_plots(stats_df)
+    scatter_rgb = _decode_data_uri_rgb(plots["places_vs_transitions"]["image"])
+
+    marker_edge_rgb = _hex_to_rgb(gen_stats.CHART_MARKER_EDGE_COLOR)
+    assert np.any(np.all(scatter_rgb.reshape(-1, 3) == marker_edge_rgb, axis=1))
+
+    interior_colors = _extract_chromatic_interior_colors(scatter_rgb)
+    assert interior_colors
+    for rgb in interior_colors:
+        assert _contrast_ratio_on_white(rgb) >= 3.0
