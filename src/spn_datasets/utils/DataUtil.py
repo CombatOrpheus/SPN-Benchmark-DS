@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
+import re
 import toml
 import numpy as np
+
+_SPN_MU_PATTERN = re.compile(r'"spn_mu"\s*:\s*(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}])')
 
 
 def create_directory(path):
@@ -51,6 +54,23 @@ def load_jsonl_file(file_path):
         for line in f:
             if line.strip():
                 yield json.loads(line)
+
+
+def load_jsonl_file_with_raw(file_path):
+    """Loads data from a JSONL file, skipping the header, yielding raw lines alongside parsed dicts.
+
+    Args:
+        file_path (str or Path): The path to the JSONL file.
+
+    Yields:
+        tuple[str, dict]: A tuple of (stripped_raw_line, parsed_dict) for each non-empty line.
+    """
+    with open(file_path, "r", encoding="utf-8") as f:
+        next(f, None)
+        for line in f:
+            stripped = line.strip()
+            if stripped:
+                yield stripped, json.loads(stripped)
 
 
 def load_toml_file(file_path):
@@ -273,17 +293,33 @@ def sample_from_jsonl_file(num_samples, file_path):
             line = line.strip()
             if not line:
                 continue
-            data = json.loads(line)
-            if -100 <= data["spn_mu"] <= 100:
+
+            match = _SPN_MU_PATTERN.search(line)
+            if match is not None:
+                pos = match.start() - 1
+                while pos >= 0 and line[pos] in " \t":
+                    pos -= 1
+                if pos >= 0 and line[pos] in "{,":
+                    spn_mu = float(match.group(1))
+                    entry = line
+                else:
+                    match = None
+
+            if match is None:
+                data = json.loads(line)
+                spn_mu = data["spn_mu"]
+                entry = data
+
+            if -100 <= spn_mu <= 100:
                 valid_count += 1
                 if len(reservoir) < num_samples:
-                    reservoir.append(data)
+                    reservoir.append(entry)
                 else:
                     idx = np.random.randint(0, valid_count)
                     if idx < num_samples:
-                        reservoir[idx] = data
+                        reservoir[idx] = entry
 
-    return reservoir
+    return [json.loads(item) if isinstance(item, str) else item for item in reservoir]
 
 
 def create_data_dictionary(all_data):

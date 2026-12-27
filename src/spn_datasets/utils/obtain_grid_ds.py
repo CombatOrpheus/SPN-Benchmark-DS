@@ -79,13 +79,13 @@ def partition_data_into_grid(grid_dir, accumulate_data, raw_data_path, config):
     col_m = grid_config["col_m"]
     dir_counts = np.asarray(grid_config["json_count"])
 
-    # Load data from the JSONL file, which returns a generator
-    all_data_generator = DU.load_jsonl_file(raw_data_path)
+    # Stream raw lines alongside parsed dicts to avoid re-serializing unchanged records
+    all_data_generator = DU.load_jsonl_file_with_raw(raw_data_path)
     file_mode = "a" if accumulate_data else "w"
     cell_handles = {}
 
     with ExitStack() as stack:
-        for data in all_data_generator:
+        for raw_line, data in all_data_generator:
             p_idx = get_grid_index(len(data["petri_net"]), row_p)
             m_idx = get_grid_index(len(data["arr_vlist"]), col_m)
             dir_counts[p_idx - 1, m_idx - 1] += 1
@@ -96,7 +96,7 @@ def partition_data_into_grid(grid_dir, accumulate_data, raw_data_path, config):
                 save_path = grid_dir / f"p{p_idx}" / f"m{m_idx}" / CELL_DATA_FILENAME
                 handle = stack.enter_context(open(save_path, file_mode, encoding="utf-8"))
                 cell_handles[cell_key] = handle
-            FW.write_to_jsonl(handle, data)
+            handle.write(raw_line + "\n")
 
     grid_config["json_count"] = dir_counts.tolist()
     DU.save_data_to_json_file(grid_dir / "config.json", grid_config)
