@@ -1176,7 +1176,16 @@ def _normalize_p_inv_inplace(p_inv, cur_p: int):
 
 
 @numba.jit(nopython=True, cache=True)
-def _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p: int, cur_t: int) -> int:
+def _apply_parallel_place_inplace(
+    pre,
+    post,
+    m0,
+    p_inv,
+    cur_p: int,
+    cur_t: int,
+    t_pre_sum=None,
+    t_post_sum=None,
+) -> int:
     """Applies a parallel_place refinement in-place without overflowing int64 p_inv."""
     half_int64_max = np.int64(4611686018427387903)
     p = np.random.randint(0, cur_p)
@@ -1186,8 +1195,14 @@ def _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p: int, cur_t: int) 
         half_w = p_inv[p] // 2
         p_new = cur_p
         for t in range(cur_t):
-            pre[p_new, t] = pre[p, t]
-            post[p_new, t] = post[p, t]
+            val_pre = pre[p, t]
+            val_post = post[p, t]
+            pre[p_new, t] = val_pre
+            post[p_new, t] = val_post
+            if t_pre_sum is not None and val_pre != 0:
+                t_pre_sum[t] += val_pre
+            if t_post_sum is not None and val_post != 0:
+                t_post_sum[t] += val_post
         m0[p_new] = m0[p]
         p_inv[p] = half_w
         p_inv[p_new] = half_w
@@ -1204,8 +1219,14 @@ def _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p: int, cur_t: int) 
     if not would_overflow:
         p_new = cur_p
         for t in range(cur_t):
-            pre[p_new, t] = pre[p, t]
-            post[p_new, t] = post[p, t]
+            val_pre = pre[p, t]
+            val_post = post[p, t]
+            pre[p_new, t] = val_pre
+            post[p_new, t] = val_post
+            if t_pre_sum is not None and val_pre != 0:
+                t_pre_sum[t] += val_pre
+            if t_post_sum is not None and val_post != 0:
+                t_post_sum[t] += val_post
         m0[p_new] = m0[p]
         half_w = p_inv[p]
         for i in range(cur_p):
@@ -1235,8 +1256,14 @@ def _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p: int, cur_t: int) 
         p = chosen_p
     p_new = cur_p
     for t in range(cur_t):
-        pre[p_new, t] = pre[p, t]
-        post[p_new, t] = post[p, t]
+        val_pre = pre[p, t]
+        val_post = post[p, t]
+        pre[p_new, t] = val_pre
+        post[p_new, t] = val_post
+        if t_pre_sum is not None and val_pre != 0:
+            t_pre_sum[t] += val_pre
+        if t_post_sum is not None and val_post != 0:
+            t_post_sum[t] += val_post
     m0[p_new] = m0[p]
     old_w = p_inv[p]
     if old_w >= 2:
@@ -1321,19 +1348,41 @@ def _generate_modular_petri_net_core(
     m0[0] = init_tokens
     p_inv[0] = 1
 
+    # Incremental transition summaries for pure 1-in/1-out edge tracking
+    t_pre_sum = np.empty(num_transitions, dtype=np.int32)
+    t_post_sum = np.empty(num_transitions, dtype=np.int32)
+    t_pre_place = np.empty(num_transitions, dtype=np.int32)
+    t_post_place = np.empty(num_transitions, dtype=np.int32)
+    t_pre_sum[0] = 1
+    t_post_sum[0] = 1
+    t_pre_place[0] = 0
+    t_post_place[0] = 0
+
     cur_p = 1
     cur_t = 1
     fork_joins_used = 0
 
-    # Scratch buffers for S-path and resource-cycle searches
-    adj_count = np.empty(num_places, dtype=np.int32)
-    adj_dst = np.empty((num_places, num_places), dtype=np.int32)
-    direct_edge = np.empty((num_places, num_places), dtype=np.uint8)
-    visited = np.empty(num_places, dtype=np.uint8)
-    stack = np.empty(num_places, dtype=np.int32)
-    cand_src = np.empty(num_places * num_places * 2, dtype=np.int32)
-    cand_dst = np.empty(num_places * num_places * 2, dtype=np.int32)
-    delta = np.empty(num_transitions, dtype=np.int32)
+    # Lazy scratch buffer placeholders (typed for Numba nopython=True static typing)
+    empty_i32_1d = np.empty(0, dtype=np.int32)
+    empty_i32_2d = np.empty((0, 0), dtype=np.int32)
+    empty_u8_1d = np.empty(0, dtype=np.uint8)
+    empty_u8_2d = np.empty((0, 0), dtype=np.uint8)
+    adj_count = empty_i32_1d
+    adj_dst = empty_i32_2d
+    delta = empty_i32_1d
+    p_order = empty_i32_1d
+    direct_edge = empty_u8_2d
+    reach = empty_u8_2d
+    visited = empty_u8_1d
+    stack = empty_i32_1d
+    cand_src = empty_i32_1d
+    cand_dst = empty_i32_1d
+    adj_allocated = False
+    rule4_allocated = False
+    rule6_allocated = False
+    adj_dirty = True
+    reach_dirty = True
+    max_deg = num_places if num_places < num_transitions else num_transitions
 
     # Rule IDs:
     # 0: series_place (+1, +1)
@@ -1422,16 +1471,26 @@ def _generate_modular_petri_net_core(
             p_new = cur_p
             t_new = cur_t
             for t in range(cur_t):
-                pre[p_new, t] = pre[p, t]
-                pre[p, t] = 0
+                val = pre[p, t]
+                if val != 0:
+                    pre[p_new, t] = val
+                    pre[p, t] = 0
+                    if t_pre_sum[t] == 1:
+                        t_pre_place[t] = p_new
             pre[p, t_new] = 1
             post[p_new, t_new] = 1
+            t_pre_sum[t_new] = 1
+            t_post_sum[t_new] = 1
+            t_pre_place[t_new] = p
+            t_post_place[t_new] = p_new
             if m0[p] > 0 and np.random.rand() < 0.5:
                 m0[p_new] = m0[p]
                 m0[p] = 0
             p_inv[p_new] = p_inv[p]
             cur_p += 1
             cur_t += 1
+            adj_dirty = True
+            reach_dirty = True
 
         elif chosen == 1:
             # series_transition: t -> p_new -> t_new
@@ -1461,9 +1520,17 @@ def _generate_modular_petri_net_core(
                     post[p, t] = 0
             post[p_new, t] = 1
             pre[p_new, t_new] = 1
+            t_post_sum[t_new] = t_post_sum[t]
+            t_post_place[t_new] = t_post_place[t]
+            t_pre_sum[t_new] = 1
+            t_pre_place[t_new] = p_new
+            t_post_sum[t] = 1
+            t_post_place[t] = p_new
             p_inv[p_new] = new_w
             cur_p += 1
             cur_t += 1
+            adj_dirty = True
+            reach_dirty = True
 
         elif chosen == 2:
             # parallel_branch: t -> {p_a, p_b} -> t_join
@@ -1507,6 +1574,12 @@ def _generate_modular_petri_net_core(
             post[p_b, t] = 1
             pre[p_a, t_join] = 1
             pre[p_b, t_join] = 1
+            t_post_sum[t_join] = t_post_sum[t]
+            t_post_place[t_join] = t_post_place[t]
+            t_pre_sum[t_join] = 2
+            t_pre_place[t_join] = -1
+            t_post_sum[t] = 2
+            t_post_place[t] = -1
             if need_double:
                 for p in range(cur_p):
                     p_inv[p] *= 2
@@ -1520,6 +1593,8 @@ def _generate_modular_petri_net_core(
             cur_t += 1
             fork_joins_used += 1
             _normalize_p_inv_inplace(p_inv, cur_p)
+            adj_dirty = True
+            reach_dirty = True
 
         elif chosen == 3:
             # choice_loop: p -> t_enter -> p_new -> t_exit -> p
@@ -1531,9 +1606,19 @@ def _generate_modular_petri_net_core(
             post[p_new, t_enter] = 1
             pre[p_new, t_exit] = 1
             post[p, t_exit] = 1
+            t_pre_sum[t_enter] = 1
+            t_post_sum[t_enter] = 1
+            t_pre_place[t_enter] = p
+            t_post_place[t_enter] = p_new
+            t_pre_sum[t_exit] = 1
+            t_post_sum[t_exit] = 1
+            t_pre_place[t_exit] = p_new
+            t_post_place[t_exit] = p
             p_inv[p_new] = p_inv[p]
             cur_p += 1
             cur_t += 2
+            adj_dirty = True
+            reach_dirty = True
 
         elif chosen == 4:
             # resource_cycle: attach bounded complementary resource place
@@ -1559,35 +1644,44 @@ def _generate_modular_petri_net_core(
             chosen_cap = 0
 
             if not total_w_overflow:
-                # Build pure 1-in/1-out adjacency
-                for p in range(cur_p):
-                    adj_count[p] = 0
-                for t in range(cur_t):
-                    pre_sum = 0
-                    post_sum = 0
-                    u = -1
-                    v = -1
+                if not adj_allocated:
+                    adj_count = np.empty(num_places, dtype=np.int32)
+                    adj_dst = np.empty((num_places, max_deg), dtype=np.int32)
+                    adj_allocated = True
+                if not rule4_allocated:
+                    delta = np.empty(num_transitions, dtype=np.int32)
+                    p_order = np.empty(num_places, dtype=np.int32)
+                    rule4_allocated = True
+
+                # Rebuild pure 1-in/1-out adjacency in O(cur_t) only when dirty
+                if adj_dirty:
                     for p in range(cur_p):
-                        if pre[p, t] != 0:
-                            pre_sum += pre[p, t]
-                            u = p
-                        if post[p, t] != 0:
-                            post_sum += post[p, t]
-                            v = p
-                    if pre_sum == 1 and post_sum == 1 and u != v:
-                        # Avoid duplicate neighbor entries
-                        exists = False
-                        for k in range(adj_count[u]):
-                            if adj_dst[u, k] == v:
-                                exists = True
-                                break
-                        if not exists:
-                            adj_dst[u, adj_count[u]] = v
-                            adj_count[u] += 1
+                        adj_count[p] = 0
+                    for t in range(cur_t):
+                        if t_pre_sum[t] == 1 and t_post_sum[t] == 1:
+                            u = t_pre_place[t]
+                            v = t_post_place[t]
+                            if u != v:
+                                exists = False
+                                for k in range(adj_count[u]):
+                                    if adj_dst[u, k] == v:
+                                        exists = True
+                                        break
+                                if not exists:
+                                    adj_dst[u, adj_count[u]] = v
+                                    adj_count[u] += 1
+                    adj_dirty = False
 
                 # Try random starting places for a 2-place region first, then 1-place region
                 max_res_cap = 3 if pub >= 3 else pub
-                p_order = np.random.permutation(cur_p)
+                for i in range(cur_p):
+                    p_order[i] = i
+                for i in range(cur_p - 1, 0, -1):
+                    j = np.random.randint(0, i + 1)
+                    tmp = p_order[i]
+                    p_order[i] = p_order[j]
+                    p_order[j] = tmp
+
                 if cur_p >= 3:
                     for idx in range(cur_p):
                         p0 = p_order[idx]
@@ -1659,8 +1753,10 @@ def _generate_modular_petri_net_core(
                 for t in range(cur_t):
                     if delta[t] == 1:
                         pre[p_res, t] = 1
+                        t_pre_sum[t] += 1
                     elif delta[t] == -1:
                         post[p_res, t] = 1
+                        t_post_sum[t] += 1
                 init_s = m0[sub0] + (m0[sub1] if sub_len == 2 else 0)
                 m0[p_res] = chosen_cap - init_s
                 p_inv[sub0] += 1
@@ -1671,78 +1767,116 @@ def _generate_modular_petri_net_core(
                 _normalize_p_inv_inplace(p_inv, cur_p)
             else:
                 # Fallback to parallel_place
-                cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t)
+                cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t, t_pre_sum, t_post_sum)
+            adj_dirty = True
+            reach_dirty = True
 
         elif chosen == 5:
             # parallel_place
-            cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t)
+            cur_p = _apply_parallel_place_inplace(pre, post, m0, p_inv, cur_p, cur_t, t_pre_sum, t_post_sum)
+            adj_dirty = True
+            reach_dirty = True
 
         else:
             # parallel_transition: prefer non-duplicate pure S-path bypass/retry
-            for p in range(cur_p):
-                adj_count[p] = 0
-                for q in range(cur_p):
-                    direct_edge[p, q] = 0
+            if not adj_allocated:
+                adj_count = np.empty(num_places, dtype=np.int32)
+                adj_dst = np.empty((num_places, max_deg), dtype=np.int32)
+                adj_allocated = True
+            if not rule6_allocated:
+                direct_edge = np.empty((num_places, num_places), dtype=np.uint8)
+                reach = np.empty((num_places, num_places), dtype=np.uint8)
+                visited = np.empty(num_places, dtype=np.uint8)
+                stack = np.empty(num_places, dtype=np.int32)
+                cand_src = np.empty(num_places * num_places, dtype=np.int32)
+                cand_dst = np.empty(num_places * num_places, dtype=np.int32)
+                rule6_allocated = True
 
-            for t in range(cur_t):
-                pre_sum = 0
-                post_sum = 0
-                u = -1
-                v = -1
+            if reach_dirty:
                 for p in range(cur_p):
-                    if pre[p, t] != 0:
-                        pre_sum += pre[p, t]
-                        u = p
-                    if post[p, t] != 0:
-                        post_sum += post[p, t]
-                        v = p
-                if pre_sum == 1 and post_sum == 1 and u != v:
-                    if direct_edge[u, v] == 0:
-                        direct_edge[u, v] = 1
-                        adj_dst[u, adj_count[u]] = v
-                        adj_count[u] += 1
+                    adj_count[p] = 0
+                    for q in range(cur_p):
+                        direct_edge[p, q] = 0
+                        reach[p, q] = 0
 
-            n_cands = 0
-            for start in range(cur_p):
-                if adj_count[start] == 0:
-                    continue
-                for p in range(cur_p):
-                    visited[p] = 0
-                visited[start] = 1
-                top = 0
-                for k in range(adj_count[start]):
-                    stack[top] = adj_dst[start, k]
-                    top += 1
-                while top > 0:
-                    top -= 1
-                    curr = stack[top]
-                    if visited[curr] != 0:
+                for t in range(cur_t):
+                    if t_pre_sum[t] == 1 and t_post_sum[t] == 1:
+                        u = t_pre_place[t]
+                        v = t_post_place[t]
+                        if u != v and direct_edge[u, v] == 0:
+                            direct_edge[u, v] = 1
+                            adj_dst[u, adj_count[u]] = v
+                            adj_count[u] += 1
+
+                for start in range(cur_p):
+                    if adj_count[start] == 0:
                         continue
-                    visited[curr] = 1
-                    if direct_edge[start, curr] == 0:
-                        cand_src[n_cands] = start
-                        cand_dst[n_cands] = curr
-                        n_cands += 1
-                    if direct_edge[curr, start] == 0:
-                        cand_src[n_cands] = curr
-                        cand_dst[n_cands] = start
-                        n_cands += 1
-                    for k in range(adj_count[curr]):
-                        nxt = adj_dst[curr, k]
+                    for p in range(cur_p):
+                        visited[p] = 0
+                    visited[start] = 1
+                    top = 0
+                    for k in range(adj_count[start]):
+                        nxt = adj_dst[start, k]
                         if visited[nxt] == 0:
+                            visited[nxt] = 1
                             stack[top] = nxt
                             top += 1
+                    while top > 0:
+                        top -= 1
+                        curr = stack[top]
+                        reach[start, curr] = 1
+                        for k in range(adj_count[curr]):
+                            nxt = adj_dst[curr, k]
+                            if visited[nxt] == 0:
+                                visited[nxt] = 1
+                                stack[top] = nxt
+                                top += 1
+
+                adj_dirty = False
+                reach_dirty = False
+
+            n_cands = 0
+            for u in range(cur_p):
+                for v in range(cur_p):
+                    if u != v and direct_edge[u, v] == 0:
+                        if reach[u, v] != 0 or reach[v, u] != 0:
+                            cand_src[n_cands] = u
+                            cand_dst[n_cands] = v
+                            n_cands += 1
 
             t_new = cur_t
             if n_cands > 0:
                 pick = np.random.randint(0, n_cands)
-                pre[cand_src[pick], t_new] = 1
-                post[cand_dst[pick], t_new] = 1
+                u = cand_src[pick]
+                v = cand_dst[pick]
+                pre[u, t_new] = 1
+                post[v, t_new] = 1
+                t_pre_sum[t_new] = 1
+                t_post_sum[t_new] = 1
+                t_pre_place[t_new] = u
+                t_post_place[t_new] = v
+
+                direct_edge[u, v] = 1
+                adj_dst[u, adj_count[u]] = v
+                adj_count[u] += 1
+
+                # Bypass edges (reach[u, v] == 1) add no new transitive paths;
+                # retry edges (reach[u, v] == 0) update only ancestor-descendant pairs.
+                if reach[u, v] == 0:
+                    for a in range(cur_p):
+                        if a == u or reach[a, u] != 0:
+                            for b in range(cur_p):
+                                if a != b and (b == v or reach[v, b] != 0):
+                                    reach[a, b] = 1
             else:
                 t = np.random.randint(0, cur_t)
                 for p in range(cur_p):
                     pre[p, t_new] = pre[p, t]
                     post[p, t_new] = post[p, t]
+                t_pre_sum[t_new] = t_pre_sum[t]
+                t_post_sum[t_new] = t_post_sum[t]
+                t_pre_place[t_new] = t_pre_place[t]
+                t_post_place[t_new] = t_post_place[t]
             cur_t += 1
 
     # Randomly permute place rows and transition columns to eliminate construction-order bias

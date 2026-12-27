@@ -490,3 +490,35 @@ def test_generate_modular_petri_net_large_skewed_no_overflow(num_places, num_tra
     assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
     assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
     assert SPN.is_connected(net)
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (15, 60),
+        (20, 80),
+        (30, 100),
+    ],
+)
+def test_generate_modular_petri_net_skewed_transitions_gt_places(num_places, num_transitions):
+    """Regression test: skewed T > P nets must preserve liveness/boundedness without DFS stack overflow."""
+    for _ in range(10):
+        net = generate_modular_petri_net(num_places, num_transitions)
+        assert net.shape == (num_places, 2 * num_transitions + 1)
+        assert net.dtype == np.int32
+
+        pre = net[:, :num_transitions]
+        post = net[:, num_transitions : 2 * num_transitions]
+        m0 = net[:, -1]
+
+        assert np.all(pre >= 0)
+        assert np.all(post >= 0)
+        assert np.all(m0 >= 0)
+        assert np.sum(m0) > 0
+        assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
+        assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
+        assert SPN.is_connected(net)
+
+    # Verify liveness, boundedness, and reversibility via reachability graph (bounded fork-joins avoids state cap)
+    net_checked = generate_modular_petri_net(num_places, num_transitions, max_fork_joins=1)
+    _assert_valid_live_bounded_net(net_checked, num_places, num_transitions)
