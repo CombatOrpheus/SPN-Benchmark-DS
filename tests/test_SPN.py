@@ -846,3 +846,80 @@ def test_solve_dense_square_and_array_non_contiguous_b_sq():
     assert np.allclose(probs_arr_strided, expected, atol=1e-15, rtol=0.0)
     assert np.allclose(probs_ss_strided, expected, atol=1e-15, rtol=0.0)
     assert np.allclose(probs_sq_col, expected, atol=1e-15, rtol=0.0)
+
+
+def test_spn_reachability_arrays_are_int32_end_to_end():
+    """Regression test: filter_spn and get_spn_info emit np.int32 reachability arrays and accept int64 inputs."""
+    from spn_datasets.generator.SPN import (
+        _create_spn_result_dict,
+        compute_qualitative_properties,
+        filter_spn,
+        generate_stochastic_net_task,
+        generate_stochastic_net_task_with_rates,
+        get_spn_info,
+    )
+
+    # Connected 3-place ring with 2 tokens -> 6 reachable markings
+    petri_net = np.array(
+        [
+            [1, 0, 0, 0, 0, 1, 2],
+            [0, 1, 0, 1, 0, 0, 0],
+            [0, 0, 1, 0, 1, 0, 0],
+        ],
+        dtype=np.int32,
+    )
+
+    np.random.seed(42)
+    res, ok = filter_spn(petri_net, place_upper_bound=10, marks_lower_limit=2, marks_upper_limit=500)
+    assert ok is True
+    assert res["arr_vlist"].dtype == np.int32
+    assert res["arr_edge"].dtype == np.int32
+    assert res["arr_tranidx"].dtype == np.int32
+
+    # Zero-copy when _create_spn_result_dict receives int32 arrays
+    res_direct = _create_spn_result_dict(
+        petri_net,
+        res["arr_vlist"],
+        res["arr_edge"],
+        res["arr_tranidx"],
+        res["spn_labda"],
+        res["spn_steadypro"],
+        res["spn_markdens"],
+        res["spn_allmus"],
+    )
+    assert res_direct["arr_vlist"] is res["arr_vlist"]
+    assert res_direct["arr_edge"] is res["arr_edge"]
+    assert res_direct["arr_tranidx"] is res["arr_tranidx"]
+
+    # External callers passing int64 arrays still work and produce identical numerical outputs with int32 storage
+    v64 = res["arr_vlist"].astype(np.int64)
+    e64 = res["arr_edge"].astype(np.int64)
+    t64 = res["arr_tranidx"].astype(np.int64)
+
+    res_info, ok_info = get_spn_info(petri_net, v64, e64, t64, res["spn_labda"])
+    assert ok_info is True
+    assert res_info["arr_vlist"].dtype == np.int32
+    assert res_info["arr_edge"].dtype == np.int32
+    assert res_info["arr_tranidx"].dtype == np.int32
+    assert np.array_equal(res_info["arr_vlist"], v64)
+    assert np.array_equal(res_info["arr_edge"], e64)
+    assert np.array_equal(res_info["arr_tranidx"], t64)
+    assert np.allclose(res_info["spn_steadypro"], res["spn_steadypro"], atol=1e-15, rtol=0.0)
+    assert np.allclose(res_info["spn_allmus"], res["spn_allmus"], atol=1e-15, rtol=0.0)
+
+    qual32 = compute_qualitative_properties(res["arr_vlist"], res["arr_edge"])
+    qual64 = compute_qualitative_properties(v64, e64)
+    assert qual32 == qual64
+
+    probs64, dens64, marks64, ok64 = generate_stochastic_net_task_with_rates(v64, e64, t64, res["spn_labda"])
+    assert ok64 is True
+    assert np.allclose(probs64, res["spn_steadypro"], atol=1e-15, rtol=0.0)
+    assert np.allclose(dens64, res["spn_markdens"], atol=1e-15, rtol=0.0)
+    assert np.allclose(marks64, res["spn_allmus"], atol=1e-15, rtol=0.0)
+
+    np.random.seed(99)
+    p1, _, _, _, ok1 = generate_stochastic_net_task(res["arr_vlist"], res["arr_edge"], res["arr_tranidx"], 3)
+    np.random.seed(99)
+    p2, _, _, _, ok2 = generate_stochastic_net_task(v64, e64, t64, 3)
+    assert ok1 is True and ok2 is True
+    assert np.allclose(p1, p2, atol=1e-15, rtol=0.0)

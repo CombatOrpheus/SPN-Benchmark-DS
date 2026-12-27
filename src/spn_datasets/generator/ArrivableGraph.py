@@ -11,6 +11,10 @@ import threading
 # Thread-local storage for scratchpad buffers to avoid allocations per SPN
 _scratchpad = threading.local()
 
+_INT32_MIN = int(np.iinfo(np.int32).min)
+_INT32_MAX = int(np.iinfo(np.int32).max)
+_SAFE_INT32_TYPES = (np.int8, np.int16, np.int32, np.uint8, np.uint16)
+
 
 def _get_scratchpad(max_markings, num_places, num_transitions):
     """Returns buffers from a single grow-only thread-local scratchpad."""
@@ -61,7 +65,7 @@ def _get_scratchpad(max_markings, num_places, num_transitions):
         sp.num_used_ptr = np.zeros(1, dtype=np.int64)
 
     if needed_visited > sp.cap_visited:
-        sp.visited_buf = np.empty(needed_visited, dtype=np.int64)
+        sp.visited_buf = np.empty(needed_visited, dtype=np.int32)
         sp.cap_visited = needed_visited
 
     if max_markings > sp.cap_markings:
@@ -70,9 +74,9 @@ def _get_scratchpad(max_markings, num_places, num_transitions):
         sp.cap_markings = max_markings
 
     if max_edges > sp.cap_edges:
-        sp.reach_src = np.empty(max_edges, dtype=np.int64)
-        sp.reach_dst = np.empty(max_edges, dtype=np.int64)
-        sp.edge_indices = np.empty(max_edges, dtype=np.int64)
+        sp.reach_src = np.empty(max_edges, dtype=np.int32)
+        sp.reach_dst = np.empty(max_edges, dtype=np.int32)
+        sp.edge_indices = np.empty(max_edges, dtype=np.int32)
         sp.cap_edges = max_edges
 
     if num_transitions > sp.cap_transitions:
@@ -298,7 +302,7 @@ def _bfs_core(
 
     initial_exceeds_limit = False
     for p in range(num_places):
-        if initial_marking[p] > place_upper_limit:
+        if np.int64(initial_marking[p]) > np.int64(place_upper_limit):
             initial_exceeds_limit = True
             break
 
@@ -359,7 +363,9 @@ def _bfs_core(
                 c_end = change_indptr[t + 1]
                 for idx in range(c_start, c_end):
                     delta = change_deltas[idx]
-                    if delta > 0 and current_marking[change_places[idx]] + delta > place_upper_limit:
+                    if delta > 0 and np.int64(current_marking[change_places[idx]]) + np.int64(delta) > np.int64(
+                        place_upper_limit
+                    ):
                         exceeds_limit = True
                         break
                 if exceeds_limit:
@@ -485,11 +491,33 @@ def generate_reachability_graph(
             - int: Number of transitions in the Petri net.
             - bool: Boolean indicating if the net is bounded.
     """
+    if place_upper_limit < _INT32_MIN or place_upper_limit > _INT32_MAX:
+        raise ValueError(
+            f"place_upper_limit ({place_upper_limit}) must fit within int32 bounds [{_INT32_MIN}, {_INT32_MAX}]."
+        )
+    if max_markings_to_explore < _INT32_MIN or max_markings_to_explore > _INT32_MAX:
+        raise ValueError(
+            f"max_markings_to_explore ({max_markings_to_explore}) must fit within int32 bounds "
+            f"[{_INT32_MIN}, {_INT32_MAX}]."
+        )
+
     incidence_matrix = np.asarray(incidence_matrix_with_initial)
     num_transitions = incidence_matrix.shape[1] // 2
+    if num_transitions > _INT32_MAX:
+        raise ValueError(f"num_transitions ({num_transitions}) exceeds int32 maximum ({_INT32_MAX}).")
+
+    if incidence_matrix.size > 0 and incidence_matrix.dtype.type not in _SAFE_INT32_TYPES:
+        min_val = int(incidence_matrix.min())
+        max_val = int(incidence_matrix.max())
+        if min_val < _INT32_MIN or max_val > _INT32_MAX:
+            raise ValueError(
+                f"incidence_matrix_with_initial values [{min_val}, {max_val}] must fit within int32 bounds "
+                f"[{_INT32_MIN}, {_INT32_MAX}]."
+            )
+
     pre_matrix = incidence_matrix[:, :num_transitions]
     post_matrix = incidence_matrix[:, num_transitions:-1]
-    initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int64)
+    initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int32)
 
     num_places = initial_marking.shape[0]
     (
@@ -541,9 +569,9 @@ def generate_reachability_graph(
 
     if (not is_bounded and not return_unbounded_graph) or visited_markings_list.shape[0] < min_markings:
         return (
-            np.empty((0, num_places), dtype=np.int64),
-            np.empty((0, 2), dtype=np.int64),
-            np.empty((0,), dtype=np.int64),
+            np.empty((0, num_places), dtype=np.int32),
+            np.empty((0, 2), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
             num_transitions,
             is_bounded,
         )
@@ -552,7 +580,7 @@ def generate_reachability_graph(
     # To prevent issues if these arrays are modified later while the scratchpad is reused,
     # we copy them out.
     visited_markings_list = visited_markings_list.copy()
-    reachability_edges = np.empty((reach_src.shape[0], 2), dtype=np.int64)
+    reachability_edges = np.empty((reach_src.shape[0], 2), dtype=np.int32)
     reachability_edges[:, 0] = reach_src
     reachability_edges[:, 1] = reach_dst
     edge_transition_indices = edge_transition_indices.copy()
