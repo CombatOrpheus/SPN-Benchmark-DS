@@ -310,6 +310,27 @@ def _build_chart_metadata(stats_df):
     }
 
 
+CHART_HIST_FILL_COLOR = "#1f5a96"
+CHART_HIST_EDGE_COLOR = "#0f2d4a"
+CHART_HIST_EDGE_LINEWIDTH = 0.8
+CHART_KDE_LINE_COLOR = "#111827"
+CHART_KDE_LINEWIDTH = 2.0
+CHART_MARKER_EDGE_COLOR = "#111827"
+CHART_MARKER_EDGE_LINEWIDTH = 0.8
+CHART_VIRIDIS_MIN = 0.0
+CHART_VIRIDIS_MAX = 0.55
+
+
+def _build_high_contrast_viridis_cmap():
+    """Returns a truncated viridis colormap whose stops all meet WCAG 3:1 contrast on white."""
+    import matplotlib
+    from matplotlib.colors import LinearSegmentedColormap
+
+    base_cmap = matplotlib.colormaps["viridis"]
+    colors = base_cmap(np.linspace(CHART_VIRIDIS_MIN, CHART_VIRIDIS_MAX, 256))
+    return LinearSegmentedColormap.from_list("viridis_high_contrast", colors)
+
+
 def generate_plots(stats_df):
     """Generates plots and accessibility metadata from the statistics DataFrame."""
     import matplotlib.pyplot as plt
@@ -319,28 +340,55 @@ def generate_plots(stats_df):
     plots = {}
     sns.set_theme(style="whitegrid")
 
+    def _render_histogram(column, title):
+        plt.figure(figsize=(10, 6))
+        ax = sns.histplot(
+            data=stats_df,
+            x=column,
+            kde=True,
+            color=CHART_HIST_FILL_COLOR,
+            edgecolor=CHART_HIST_EDGE_COLOR,
+            linewidth=CHART_HIST_EDGE_LINEWIDTH,
+            alpha=1.0,
+            line_kws={"color": CHART_KDE_LINE_COLOR, "linewidth": CHART_KDE_LINEWIDTH},
+        )
+        for line in ax.lines:
+            line.set_color(CHART_KDE_LINE_COLOR)
+        plt.title(title)
+        return _plot_to_base64(plt)
+
     # Plot 1: Distribution of Places
-    plt.figure(figsize=(10, 6))
-    sns.histplot(data=stats_df, x="places", kde=True)
-    plt.title("Distribution of Places")
-    plots["places_dist"] = {**metadata["places_dist"], "image": _plot_to_base64(plt)}
+    plots["places_dist"] = {
+        **metadata["places_dist"],
+        "image": _render_histogram("places", "Distribution of Places"),
+    }
 
     # Plot 2: Distribution of Transitions
-    plt.figure(figsize=(10, 6))
-    sns.histplot(data=stats_df, x="transitions", kde=True)
-    plt.title("Distribution of Transitions")
-    plots["transitions_dist"] = {**metadata["transitions_dist"], "image": _plot_to_base64(plt)}
+    plots["transitions_dist"] = {
+        **metadata["transitions_dist"],
+        "image": _render_histogram("transitions", "Distribution of Transitions"),
+    }
 
     # Plot 3: Distribution of States
-    plt.figure(figsize=(10, 6))
-    sns.histplot(data=stats_df, x="states", kde=True)
-    plt.title("Distribution of States")
-    plots["states_dist"] = {**metadata["states_dist"], "image": _plot_to_base64(plt)}
+    plots["states_dist"] = {
+        **metadata["states_dist"],
+        "image": _render_histogram("states", "Distribution of States"),
+    }
 
     # Plot 4: Places vs. Transitions
     plt.figure(figsize=(10, 8))
+    high_contrast_cmap = _build_high_contrast_viridis_cmap()
     sns.scatterplot(
-        data=stats_df, x="places", y="transitions", hue="states", size="states", sizes=(20, 200), palette="viridis"
+        data=stats_df,
+        x="places",
+        y="transitions",
+        hue="states",
+        size="states",
+        sizes=(20, 200),
+        palette=high_contrast_cmap,
+        edgecolor=CHART_MARKER_EDGE_COLOR,
+        linewidth=CHART_MARKER_EDGE_LINEWIDTH,
+        alpha=1.0,
     )
     plt.title("Places vs. Transitions (colored by number of states)")
     plots["places_vs_transitions"] = {**metadata["places_vs_transitions"], "image": _plot_to_base64(plt)}
