@@ -316,3 +316,121 @@ class TestObtainGridDS:
             lines = f.readlines()
             # 1 header line + 5 data lines
             assert len(lines) == 6
+
+    def test_partition_skips_write_to_jsonl_and_json_dumps(self, monkeypatch):
+        """Regression test: partition_data_into_grid passes raw lines without calling write_to_jsonl or json.dumps."""
+        raw_data_path = self.temp_dir / "passthrough_raw.jsonl"
+        records = [
+            {"petri_net": [[1, 0]] * 5, "arr_vlist": [[0, 1]] * 6, "spn_mu": 1.25, "id": 1},
+            {"petri_net": [[1, 0]] * 12, "arr_vlist": [[0, 1]] * 20, "spn_mu": -3.5, "id": 2},
+        ]
+        with open(raw_data_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"header": True}) + "\n")
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+
+        grid_config = {
+            "places_grid_boundaries": [10, 20],
+            "markings_grid_boundaries": [15],
+        }
+
+        def fail_write_to_jsonl(*args, **kwargs):
+            raise AssertionError("FileWriter.write_to_jsonl should not be called during partitioning")
+
+        def fail_json_dumps(*args, **kwargs):
+            raise AssertionError("json.dumps should not be called during partitioning")
+
+        monkeypatch.setattr(ObtainGridDS.FW, "write_to_jsonl", fail_write_to_jsonl)
+        monkeypatch.setattr(ObtainGridDS.json, "dumps", fail_json_dumps)
+
+        ObtainGridDS.partition_data_into_grid(self.grid_temp_loc, False, str(raw_data_path), grid_config)
+
+        p1_m1_lines = (self.grid_temp_loc / "p1" / "m1" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()
+        p2_m2_lines = (self.grid_temp_loc / "p2" / "m2" / ObtainGridDS.CELL_DATA_FILENAME).read_text().splitlines()
+        assert [json.loads(line) for line in p1_m1_lines] == [records[0]]
+        assert [json.loads(line) for line in p2_m2_lines] == [records[1]]
+
+        saved_config = DU.load_json_file(self.grid_temp_loc / "config.json")
+        assert saved_config["json_count"][0][0] == 1
+        assert saved_config["json_count"][1][1] == 1
+
+    def test_sample_from_jsonl_file_defers_json_loads_and_matches_baseline(self, monkeypatch):
+        """Regression test: sample_from_jsonl_file parses at most k surviving lines and matches eager baseline."""
+        jsonl_path = self.temp_dir / "deferred_samples.jsonl"
+        records = [
+            {
+                "id": i,
+                "petri_net": [[1, 0], [0, 1]],
+                "arr_vlist": [[i, i + 1]],
+                "spn_mu": float((i % 250) - 125),  # mix of valid [-100, 100] and invalid values
+            }
+            for i in range(100)
+        ]
+        with open(jsonl_path, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+
+        k = 5
+        # Compute exact eager baseline result under fixed seed
+        np.random.seed(12345)
+        expected_reservoir = []
+        valid_count = 0
+        for rec in records:
+            if -100 <= rec["spn_mu"] <= 100:
+                valid_count += 1
+                if len(expected_reservoir) < k:
+                    expected_reservoir.append(rec)
+                else:
+                    idx = np.random.randint(0, valid_count)
+                    if idx < k:
+                        expected_reservoir[idx] = rec
+
+        real_loads = json.loads
+        loads_calls = 0
+
+        def counting_loads(*args, **kwargs):
+            nonlocal loads_calls
+            loads_calls += 1
+            return real_loads(*args, **kwargs)
+
+        monkeypatch.setattr(DU.json, "loads", counting_loads)
+
+        np.random.seed(12345)
+        sampled = DU.sample_from_jsonl_file(k, jsonl_path)
+
+        assert sampled == expected_reservoir
+        assert loads_calls <= k
+
+    def test_sample_from_jsonl_file_edge_cases_and_fallback(self):
+        """Tests scientific notation, non-numeric, missing spn_mu, NaN/Inf, and malformed JSON behavior."""
+        # 1. Scientific notation and NaN/Infinity filtering
+        sci_path = self.temp_dir / "sci_samples.jsonl"
+        with open(sci_path, "w", encoding="utf-8") as f:
+            f.write('{"id": 1, "spn_mu": 1.5e-2}\n')  # valid: 0.015
+            f.write('{"id": 2, "spn_mu": -1.0E+2}\n')  # valid: -100.0
+            f.write('{"id": 3, "spn_mu": 1.0001e2}\n')  # excluded: 100.01
+            f.write('{"id": 4, "spn_mu": -2.5e2}\n')  # excluded: -250.0
+            f.write('{"id": 5, "spn_mu": NaN}\n')  # excluded via fallback
+            f.write('{"id": 6, "spn_mu": Infinity}\n')  # excluded via fallback
+            f.write('{"id": 7, "note": "\\"spn_mu\\": 5.0,", "spn_mu": 150.0}\n')  # excluded: real spn_mu is 150
+
+        sampled = DU.sample_from_jsonl_file(10, sci_path)
+        assert [rec["id"] for rec in sampled] == [1, 2]
+
+        # 2. Non-numeric spn_mu raises TypeError (same as baseline)
+        non_numeric_path = self.temp_dir / "non_numeric.jsonl"
+        non_numeric_path.write_text('{"id": 1, "spn_mu": "not_a_number"}\n', encoding="utf-8")
+        with pytest.raises(TypeError):
+            DU.sample_from_jsonl_file(5, non_numeric_path)
+
+        # 3. Missing spn_mu raises KeyError (same as baseline)
+        missing_key_path = self.temp_dir / "missing_key.jsonl"
+        missing_key_path.write_text('{"id": 1, "other": 42}\n', encoding="utf-8")
+        with pytest.raises(KeyError):
+            DU.sample_from_jsonl_file(5, missing_key_path)
+
+        # 4. Invalid JSON raises json.JSONDecodeError (same as baseline)
+        invalid_json_path = self.temp_dir / "invalid.jsonl"
+        invalid_json_path.write_text('{"id": 1, "spn_mu": }\n', encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            DU.sample_from_jsonl_file(5, invalid_json_path)
