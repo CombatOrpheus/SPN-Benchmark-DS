@@ -2,7 +2,7 @@ import json
 import time
 import numpy as np
 import pytest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from spn_datasets.generator import SPN
 from spn_datasets.generator.DataTransformation import (
     _generate_candidate_matrices,
@@ -35,19 +35,22 @@ def test_generate_candidate_matrices(base_petri_matrix):
         assert c.shape[1] == base_petri_matrix.shape[1] or c.shape[1] == 0
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
-def test_generate_rate_variations(mock_spn_task, base_petri_matrix):
-    """Test the generation of rate variations."""
-    mock_spn_task.return_value = (None, None, np.array([1.0]), True)
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+def test_generate_rate_variations(mock_prepare, base_petri_matrix):
+    """Test the generation of rate variations prepares the SPN once and solves per draw."""
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (None, None, np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
     base_variation = {
         "petri_net": base_petri_matrix,
-        "arr_vlist": [np.array([1, 0])],
+        "arr_vlist": [np.array([1, 0]), np.array([0, 1])],
         "arr_edge": np.array([[0, 1]]),
         "arr_tranidx": np.array([0]),
     }
     variations = _generate_rate_variations(base_variation, 5)
     assert len(variations) == 5
-    assert mock_spn_task.call_count == 5
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 5
 
 
 @patch("spn_datasets.generator.SPN.filter_spn")
@@ -62,15 +65,17 @@ def test_generate_petri_net_variations(mock_rate_variations, mock_filter_spn, ba
     assert len(variations) > 0
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
-def test_generate_lambda_variations(mock_rate_task, base_petri_matrix):
-    """Test the generation of lambda variations via the hoisted solver path."""
-    mock_rate_task.return_value = (
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+def test_generate_lambda_variations(mock_prepare, base_petri_matrix):
+    """Test the generation of lambda variations via the prepared SPN handle."""
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (
         np.array([0.5, 0.5]),
         np.array([[0.5, 0.5], [0.5, 0.5]]),
         np.array([0.5, 0.5]),
         True,
     )
+    mock_prepare.return_value = mock_prepared
     petri_dict = {
         "petri_net": base_petri_matrix,
         "arr_vlist": [[1, 0], [0, 1]],
@@ -79,7 +84,8 @@ def test_generate_lambda_variations(mock_rate_task, base_petri_matrix):
     }
     variations = generate_lambda_variations(petri_dict, 5)
     assert len(variations) == 5
-    assert mock_rate_task.call_count == 5
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 5
     for var in variations:
         assert np.issubdtype(var["spn_labda"].dtype, np.integer)
         assert var["arr_vlist"].dtype == np.int32
@@ -94,20 +100,22 @@ def test_generate_lambda_variations(mock_rate_task, base_petri_matrix):
 def _make_fake_filter_result(matrix):
     return {
         "petri_net": matrix,
-        "arr_vlist": [np.array([1, 0])],
+        "arr_vlist": [np.array([1, 0]), np.array([0, 1])],
         "arr_edge": np.array([[0, 1]]),
         "arr_tranidx": np.array([0]),
     }
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
 @patch("spn_datasets.generator.SPN.filter_spn")
 def test_generate_petri_net_variations_early_stopping_caps_solver_calls(
-    mock_filter_spn, mock_rate_task, base_petri_matrix
+    mock_filter_spn, mock_prepare, base_petri_matrix
 ):
     """Early stopping caps both filter_spn and rate solver calls to the exact budget."""
     mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
-    mock_rate_task.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
 
     config = {
         "enable_add_edge": True,
@@ -127,17 +135,20 @@ def test_generate_petri_net_variations_early_stopping_caps_solver_calls(
 
     assert len(variations) == 5
     assert mock_filter_spn.call_count == 2
-    assert mock_rate_task.call_count == 3
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 3
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
 @patch("spn_datasets.generator.SPN.filter_spn")
 def test_generate_petri_net_variations_early_stopping_caps_partial_rate_budget(
-    mock_filter_spn, mock_rate_task, base_petri_matrix
+    mock_filter_spn, mock_prepare, base_petri_matrix
 ):
     """When remaining budget is smaller than num_rate_variations_per_structure, rate solves are capped."""
     mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
-    mock_rate_task.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
 
     config = {
         "enable_add_edge": True,
@@ -155,15 +166,14 @@ def test_generate_petri_net_variations_early_stopping_caps_partial_rate_budget(
 
     assert len(variations) == 4
     assert mock_filter_spn.call_count == 1
-    assert mock_rate_task.call_count == 3
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 3
 
 
 @pytest.mark.parametrize("limit", [0, -1, -10])
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
 @patch("spn_datasets.generator.SPN.filter_spn")
-def test_generate_petri_net_variations_zero_or_negative_limit(
-    mock_filter_spn, mock_rate_task, base_petri_matrix, limit
-):
+def test_generate_petri_net_variations_zero_or_negative_limit(mock_filter_spn, mock_prepare, base_petri_matrix, limit):
     """Zero or negative maximum_transformations_per_sample returns [] with zero solver calls."""
     config = {
         "enable_add_edge": True,
@@ -178,18 +188,20 @@ def test_generate_petri_net_variations_zero_or_negative_limit(
 
     assert variations == []
     assert mock_filter_spn.call_count == 0
-    assert mock_rate_task.call_count == 0
+    assert mock_prepare.call_count == 0
 
 
 @pytest.mark.parametrize("extra_cfg", [{}, {"maximum_transformations_per_sample": None}])
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
 @patch("spn_datasets.generator.SPN.filter_spn")
 def test_generate_petri_net_variations_unbounded_evaluates_all_candidates(
-    mock_filter_spn, mock_rate_task, base_petri_matrix, extra_cfg
+    mock_filter_spn, mock_prepare, base_petri_matrix, extra_cfg
 ):
     """Omitting maximum_transformations_per_sample (or setting None) evaluates all candidates and rates."""
     mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
-    mock_rate_task.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
 
     config = {
         "enable_add_edge": True,
@@ -205,15 +217,16 @@ def test_generate_petri_net_variations_unbounded_evaluates_all_candidates(
     variations = generate_petri_net_variations(base_petri_matrix, config)
 
     assert mock_filter_spn.call_count == 6
-    assert mock_rate_task.call_count == 12
+    assert mock_prepare.call_count == 6
+    assert mock_prepared.solve_with_rates.call_count == 12
     assert len(variations) == 18
 
 
 @patch("spn_datasets.generator.DataTransformation.Parallel")
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
 @patch("spn_datasets.generator.SPN.filter_spn")
 def test_generate_petri_net_variations_parallel_bounded_batches(
-    mock_filter_spn, mock_rate_task, mock_parallel, base_petri_matrix
+    mock_filter_spn, mock_prepare, mock_parallel, base_petri_matrix
 ):
     """Parallel mode dispatches bounded batches instead of all candidates at once."""
     batch_sizes = []
@@ -228,7 +241,9 @@ def test_generate_petri_net_variations_parallel_bounded_batches(
 
     mock_parallel.side_effect = fake_parallel
     mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
-    mock_rate_task.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
 
     config = {
         "enable_add_edge": True,
@@ -249,7 +264,8 @@ def test_generate_petri_net_variations_parallel_bounded_batches(
     assert len(variations) == 5
     assert batch_sizes == [2]
     assert mock_filter_spn.call_count == 2
-    assert mock_rate_task.call_count == 3
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 3
 
 
 def test_generate_candidate_matrices_shuffles_uniformly_below_max_candidates(base_petri_matrix):
@@ -466,7 +482,7 @@ def test_generate_lambda_variations_equivalence_with_get_spn_info():
 
 
 def test_generate_lambda_variations_hoists_invariants_single_call():
-    """SPN.is_connected and SPN.compute_qualitative_properties run once across all lambda variations."""
+    """SPN.is_connected, compute_qualitative_properties, and prepare_stochastic_net run once across all draws."""
     petri_dict = _make_json_loaded_spn_dict(num_places=3, total_tokens=2)
 
     with (
@@ -476,9 +492,16 @@ def test_generate_lambda_variations_hoists_invariants_single_call():
             wraps=SPN.compute_qualitative_properties,
         ) as spy_qual,
         patch(
-            "spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates",
-            wraps=SPN.generate_stochastic_net_task_with_rates,
-        ) as spy_solver,
+            "spn_datasets.generator.SPN.prepare_stochastic_net",
+            wraps=SPN.prepare_stochastic_net,
+        ) as spy_prepare,
+        patch.object(
+            SPN.PreparedSPN,
+            "solve_with_rates",
+            autospec=True,
+            side_effect=SPN.PreparedSPN.solve_with_rates,
+        ) as spy_solve,
+        patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates") as spy_unprepared,
         patch("spn_datasets.generator.SPN.get_spn_info", wraps=SPN.get_spn_info) as spy_get_info,
     ):
         np.random.seed(7)
@@ -487,7 +510,9 @@ def test_generate_lambda_variations_hoists_invariants_single_call():
     assert len(variations) == 10
     assert spy_connected.call_count == 1
     assert spy_qual.call_count == 1
-    assert spy_solver.call_count == 10
+    assert spy_prepare.call_count == 1
+    assert spy_solve.call_count == 10
+    assert spy_unprepared.call_count == 0
     assert spy_get_info.call_count == 0
 
 
@@ -502,13 +527,13 @@ def test_generate_lambda_variations_non_positive_count(base_petri_matrix, num_va
     }
     with (
         patch("spn_datasets.generator.SPN.is_connected", wraps=SPN.is_connected) as spy_connected,
-        patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates") as mock_solver,
+        patch("spn_datasets.generator.SPN.prepare_stochastic_net") as mock_prepare,
     ):
         result = generate_lambda_variations(petri_dict, num_variations)
 
     assert result == []
     assert spy_connected.call_count == 0
-    assert mock_solver.call_count == 0
+    assert mock_prepare.call_count == 0
 
 
 def test_generate_lambda_variations_disconnected_and_empty_inputs(base_petri_matrix):
@@ -525,21 +550,23 @@ def test_generate_lambda_variations_disconnected_and_empty_inputs(base_petri_mat
         "arr_edge": [],
         "arr_tranidx": [],
     }
-    with patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates") as mock_solver:
+    with patch("spn_datasets.generator.SPN.prepare_stochastic_net") as mock_prepare:
         assert generate_lambda_variations(disconnected_dict, 5) == []
         assert generate_lambda_variations(empty_vertices_dict, 5) == []
-        assert mock_solver.call_count == 0
+        assert mock_prepare.call_count == 0
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
-def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_rate_task, base_petri_matrix):
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_prepare, base_petri_matrix):
     """Empty arr_edge and arr_tranidx preserve (0, 2) and (0,) int array shapes matching _create_spn_result_dict."""
-    mock_rate_task.return_value = (
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (
         np.array([1.0]),
         np.array([[1.0, 0.0], [0.0, 1.0]]),
         np.array([1.0, 0.0]),
         True,
     )
+    mock_prepare.return_value = mock_prepared
     petri_dict = {
         "petri_net": base_petri_matrix.tolist(),
         "arr_vlist": [[1, 0]],
@@ -548,6 +575,8 @@ def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_rate_tas
     }
     variations = generate_lambda_variations(petri_dict, 2)
     assert len(variations) == 2
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 2
     for var in variations:
         assert var["arr_edge"].shape == (0, 2)
         assert var["arr_edge"].dtype == np.int32
@@ -555,10 +584,12 @@ def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_rate_tas
         assert var["arr_tranidx"].dtype == np.int32
 
 
-@patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")
-def test_generate_lambda_variations_retry_cap_prevents_infinite_loop(mock_rate_task, base_petri_matrix):
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+def test_generate_lambda_variations_retry_cap_prevents_infinite_loop(mock_prepare, base_petri_matrix):
     """An unsolvable net terminates cleanly at the retry attempt cap instead of looping forever."""
-    mock_rate_task.return_value = (None, None, None, False)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (None, None, None, False)
+    mock_prepare.return_value = mock_prepared
     petri_dict = {
         "petri_net": base_petri_matrix.tolist(),
         "arr_vlist": [[1, 0], [0, 1]],
@@ -568,12 +599,15 @@ def test_generate_lambda_variations_retry_cap_prevents_infinite_loop(mock_rate_t
 
     result = generate_lambda_variations(petri_dict, 5)
     assert result == []
-    assert mock_rate_task.call_count == 50
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 50
 
-    mock_rate_task.reset_mock()
+    mock_prepare.reset_mock()
+    mock_prepared.solve_with_rates.reset_mock()
     result_custom_cap = generate_lambda_variations(petri_dict, 5, max_attempts=7)
     assert result_custom_cap == []
-    assert mock_rate_task.call_count == 7
+    assert mock_prepare.call_count == 1
+    assert mock_prepared.solve_with_rates.call_count == 7
 
 
 def test_generate_lambda_variations_benchmark_json_loaded_spn():
@@ -599,3 +633,65 @@ def test_generate_lambda_variations_benchmark_json_loaded_spn():
 
     _assert_variations_equal(actual, expected)
     assert hoisted_elapsed < baseline_elapsed
+
+
+@pytest.mark.parametrize(
+    "num_places,total_tokens",
+    [
+        (4, 3),  # n = 20 (dense)
+        (5, 5),  # n = 126 (dense)
+        (5, 6),  # n = 210 (sparse)
+    ],
+)
+def test_generate_rate_and_lambda_variations_exact_equivalence(num_places, total_tokens):
+    """Both _generate_rate_variations and generate_lambda_variations match baseline bit-for-bit."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=num_places, total_tokens=total_tokens)
+    base_var = {
+        "petri_net": np.asarray(petri_dict["petri_net"]),
+        "arr_vlist": np.asarray(petri_dict["arr_vlist"], dtype=np.int32),
+        "arr_edge": np.asarray(petri_dict["arr_edge"], dtype=np.int32),
+        "arr_tranidx": np.asarray(petri_dict["arr_tranidx"], dtype=np.int32),
+        "is_deadlock_free": True,
+        "is_reversible": True,
+        "is_safe": False,
+        "max_tokens": total_tokens,
+    }
+
+    # Compare _generate_rate_variations against direct generate_stochastic_net_task_with_rates loop
+    np.random.seed(314)
+    actual_rates = _generate_rate_variations(base_var, 8)
+
+    np.random.seed(314)
+    expected_rates = []
+    num_trans = (base_var["petri_net"].shape[1] - 1) // 2
+    for _ in range(8):
+        new_rates = np.random.randint(1, 11, size=num_trans).astype(float)
+        s_probs, m_dens, avg_marks, ok = SPN.generate_stochastic_net_task_with_rates(
+            base_var["arr_vlist"], base_var["arr_edge"], base_var["arr_tranidx"], new_rates
+        )
+        if ok:
+            expected_rates.append(
+                {
+                    "petri_net": base_var["petri_net"],
+                    "arr_vlist": base_var["arr_vlist"],
+                    "arr_edge": base_var["arr_edge"],
+                    "arr_tranidx": base_var["arr_tranidx"],
+                    "spn_labda": new_rates,
+                    "spn_steadypro": s_probs,
+                    "spn_markdens": m_dens,
+                    "spn_allmus": avg_marks,
+                    "spn_mu": float(avg_marks.sum()),
+                    "is_deadlock_free": True,
+                    "is_reversible": True,
+                    "is_safe": False,
+                    "max_tokens": total_tokens,
+                }
+            )
+    _assert_variations_equal(actual_rates, expected_rates)
+
+    # Compare generate_lambda_variations against _baseline_generate_lambda_variations
+    np.random.seed(271)
+    expected_lambdas = _baseline_generate_lambda_variations(petri_dict, 8)
+    np.random.seed(271)
+    actual_lambdas = generate_lambda_variations(petri_dict, 8)
+    _assert_variations_equal(actual_lambdas, expected_lambdas)

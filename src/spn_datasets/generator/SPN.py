@@ -385,6 +385,147 @@ def _build_aligned_csr_numba(
     return num_nnz
 
 
+@numba.njit(
+    numba.types.Tuple(
+        (
+            numba.int32[::1],
+            numba.int32[::1],
+            numba.int32[::1],
+            numba.int32[::1],
+            numba.int64,
+        )
+    )(
+        numba.int64,
+        numba.int32[:, ::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _build_aligned_csr_pattern_numba(num_vertices, edges):
+    """Precomputes the row-aligned CSR sparsity pattern for positive-rate sweeps.
+
+    Returns:
+        Tuple of (indptr, indices, diag_slot, edge_slot, num_nnz), where
+        ``num_nnz == -1`` indicates state ``num_vertices - 1`` is structurally
+        absorbing (has no non-self-loop outgoing edges).
+    """
+    num_edges = len(edges)
+    last_state = num_vertices - 1
+
+    nnz_per_row = np.zeros(num_vertices, dtype=np.int32)
+    has_diag = np.zeros(num_vertices, dtype=np.bool_)
+    nnz_per_row[0] = num_vertices
+    has_diag[0] = True
+
+    last_state_has_outgoing = False
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        if src_idx == dest_idx:
+            continue
+        if src_idx == last_state:
+            last_state_has_outgoing = True
+        if src_idx > 0:
+            has_diag[src_idx] = True
+        if dest_idx > 0:
+            nnz_per_row[dest_idx] += 1
+
+    if not last_state_has_outgoing:
+        empty_i32 = np.empty(0, dtype=np.int32)
+        return empty_i32, empty_i32, empty_i32, empty_i32, -1
+
+    for k in range(1, num_vertices):
+        if has_diag[k]:
+            nnz_per_row[k] += 1
+
+    indptr = np.empty(num_vertices + 1, dtype=np.int32)
+    indptr[0] = 0
+    for i in range(num_vertices):
+        indptr[i + 1] = indptr[i] + nnz_per_row[i]
+    num_nnz = int(indptr[num_vertices])
+
+    indices = np.empty(num_nnz, dtype=np.int32)
+    diag_slot = np.full(num_vertices, -1, dtype=np.int32)
+    edge_slot = np.full(num_edges, -1, dtype=np.int32)
+    current_ptr = np.empty(num_vertices, dtype=np.int32)
+
+    diag_slot[0] = 0
+    for j in range(num_vertices):
+        indices[j] = j
+
+    for k in range(1, num_vertices):
+        pos = indptr[k]
+        if has_diag[k]:
+            indices[pos] = k
+            diag_slot[k] = pos
+            pos += 1
+        current_ptr[k] = pos
+
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        if src_idx == dest_idx or dest_idx == 0:
+            continue
+        pos = current_ptr[dest_idx]
+        indices[pos] = src_idx
+        edge_slot[i] = pos
+        current_ptr[dest_idx] = pos + 1
+
+    return indptr, indices, diag_slot, edge_slot, num_nnz
+
+
+@numba.njit(
+    numba.void(
+        numba.int64,
+        numba.int32[:, ::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.int32[::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _fill_aligned_csr_values_numba(
+    num_vertices,
+    edges,
+    arc_transitions,
+    lambda_values,
+    diag_slot,
+    edge_slot,
+    data,
+    diag,
+):
+    """Populates CSR data and diagonal buffers in place for a precomputed sparsity pattern."""
+    diag[0] = 1.0
+    for j in range(num_vertices):
+        data[j] = 1.0
+    for k in range(1, num_vertices):
+        diag[k] = 0.0
+
+    num_edges = len(edges)
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        if src_idx == dest_idx:
+            continue
+        rate = lambda_values[arc_transitions[i]]
+        if src_idx > 0:
+            diag[src_idx] -= rate
+        slot = edge_slot[i]
+        if slot >= 0:
+            data[slot] = rate
+
+    for k in range(1, num_vertices):
+        dslot = diag_slot[k]
+        if dslot >= 0:
+            data[dslot] = diag[k]
+
+
 from scipy.sparse import csr_array
 
 
@@ -518,6 +659,70 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
 
     avg_tokens_per_place = scratch_avg[: vertices_arr.shape[1]].copy()
     return marking_density_matrix, avg_tokens_per_place
+
+
+@numba.njit(
+    numba.types.Tuple((numba.int32[:, ::1], numba.int64))(
+        numba.int32[:, ::1],
+        numba.int64,
+        numba.boolean[::1],
+        numba.int32[::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _build_token_index_map_numba(vertices, max_token, present_tokens, token_to_idx):
+    """Builds the invariant token-index lookup table and unique token count for a reachability graph."""
+    num_states, num_places = vertices.shape
+
+    for i in range(max_token + 1):
+        present_tokens[i] = False
+
+    for s in range(num_states):
+        for p in range(num_places):
+            present_tokens[vertices[s, p]] = True
+
+    idx = 0
+    for val in range(max_token + 1):
+        if present_tokens[val]:
+            token_to_idx[val] = idx
+            idx += 1
+        else:
+            token_to_idx[val] = -1
+
+    mapped_idx = np.empty((num_states, num_places), dtype=np.int32)
+    for s in range(num_states):
+        for p in range(num_places):
+            mapped_idx[s, p] = token_to_idx[vertices[s, p]]
+
+    return mapped_idx, idx
+
+
+@numba.njit(
+    numba.types.Tuple((numba.float64[:, ::1], numba.float64[::1]))(
+        numba.int32[:, ::1],
+        numba.int32[:, ::1],
+        numba.int64,
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _compute_average_markings_prepared_numba(vertices, mapped_idx, num_unique, steady_state_probs):
+    """Computes marking density and average markings in a single pass using a precomputed token map."""
+    num_states, num_places = vertices.shape
+    marking_density = np.zeros((num_places, num_unique), dtype=np.float64)
+    avg_tokens = np.zeros(num_places, dtype=np.float64)
+
+    for s in range(num_states):
+        prob = steady_state_probs[s]
+        for p in range(num_places):
+            avg_tokens[p] += vertices[s, p] * prob
+            marking_density[p, mapped_idx[s, p]] += prob
+
+    return marking_density, avg_tokens
 
 
 @numba.njit(
@@ -765,6 +970,92 @@ def _verify_and_normalize_dense_numba(A_dense, b_sq, cand, tol):
     return 0
 
 
+@numba.njit(
+    numba.types.Tuple(
+        (
+            numba.float64[::1],
+            numba.float64[:, ::1],
+            numba.float64[::1],
+            numba.int64,
+        )
+    )(
+        numba.int64,
+        numba.int32[:, ::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.int32[:, ::1],
+        numba.int32[:, ::1],
+        numba.int64,
+        numba.float64[:, ::1],
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _solve_dense_prepared_numba(
+    num_vertices,
+    edges,
+    arc_transitions,
+    rates,
+    vertices,
+    mapped_idx,
+    num_unique,
+    A_dense,
+    b_sq,
+):
+    """Fused dense assembly, LU solve, residual verification, and prepared markings computation.
+
+    Returns:
+        (steady_state_probs, marking_density, avg_markings, status) where status is:
+        - 0: Success; all output arrays are freshly allocated and normalized.
+        - -1: Non-finite rate encountered (caller returns failure immediately).
+        - 1: LU residual exceeded tolerance (caller should run _solve_dense_array fallbacks).
+        - 2: Valid residual, but prob_sum <= 1e-9 (caller returns failure immediately).
+    """
+    for i in range(len(rates)):
+        if not math.isfinite(rates[i]):
+            return (
+                np.empty(0, dtype=np.float64),
+                np.empty((0, 0), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                -1,
+            )
+
+    for i in range(num_vertices):
+        for j in range(num_vertices):
+            A_dense[i, j] = 0.0
+        b_sq[i] = 0.0
+
+    num_edges = len(edges)
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        rate = rates[arc_transitions[i]]
+        if src_idx > 0:
+            A_dense[src_idx - 1, src_idx] -= rate
+        if dest_idx > 0:
+            A_dense[dest_idx - 1, src_idx] += rate
+
+    last_row = num_vertices - 1
+    for j in range(num_vertices):
+        A_dense[last_row, j] = 1.0
+    b_sq[last_row] = 1.0
+
+    cand = np.linalg.solve(A_dense, b_sq)
+    status = _verify_and_normalize_dense_numba(A_dense, b_sq, cand, 2e-4)
+    if status != 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty((0, 0), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            status,
+        )
+
+    marking_density, avg_markings = _compute_average_markings_prepared_numba(vertices, mapped_idx, num_unique, cand)
+    return cand, marking_density, avg_markings, 0
+
+
 def _solve_dense_array(A_dense: np.ndarray, b_sq: np.ndarray, b_norm: float) -> Tuple[np.ndarray | None, int]:
     """Solves a dense square system using LU solve, absorbing-state check, and SVD lstsq fallback.
 
@@ -971,6 +1262,104 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
     return None
 
 
+def _solve_aligned_csr_views(
+    num_vertices: int,
+    num_nnz: int,
+    data_view: np.ndarray,
+    indices_view: np.ndarray,
+    indptr_view: np.ndarray,
+    diag_view: np.ndarray,
+    b_work: np.ndarray,
+) -> np.ndarray | None:
+    """Solves an already-assembled row-aligned CSR system with adaptive dense/BiCGSTAB/GMRES/LSQR routing."""
+    if num_nnz < 0:
+        probs = np.zeros(num_vertices, dtype=np.float64)
+        probs[-1] = 1.0
+        return probs
+
+    if num_vertices <= 512 and (num_nnz / (num_vertices * num_vertices)) > 0.25:
+        A_work = csr_array(
+            (data_view.copy(), indices_view.copy(), indptr_view.copy()),
+            shape=(num_vertices, num_vertices),
+        )
+        A_work.sum_duplicates()
+        probs, info = _solve_dense_square(A_work, b_work, 1.0)
+        return probs if info == 0 else None
+
+    (
+        scratch_inv_diag,
+        scratch_x,
+        scratch_r,
+        scratch_rtilde,
+        scratch_p,
+        scratch_phat,
+        scratch_v,
+        scratch_shat,
+        scratch_t,
+    ) = _get_bicgstab_scratchpad(num_vertices)
+
+    info = _bicgstab_csr_jacobi_numba(
+        num_vertices,
+        data_view,
+        indices_view,
+        indptr_view,
+        diag_view,
+        b_work,
+        1e-5,
+        1e-5,
+        min(200, num_vertices),
+        scratch_inv_diag,
+        scratch_x,
+        scratch_r,
+        scratch_rtilde,
+        scratch_p,
+        scratch_phat,
+        scratch_v,
+        scratch_shat,
+        scratch_t,
+    )
+    if info == 0:
+        probs = scratch_x[:num_vertices].copy()
+        probs[probs < 0] = 0
+        prob_sum = probs.sum()
+        if prob_sum > 1e-9:
+            probs /= prob_sum
+            return probs
+        return None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        A_work = csr_array(
+            (data_view.copy(), indices_view.copy(), indptr_view.copy()),
+            shape=(num_vertices, num_vertices),
+        )
+        A_work.sum_duplicates()
+
+        if num_vertices <= 512:
+            probs, info = _solve_dense_square(A_work, b_work, 1.0)
+            return probs if info == 0 else None
+
+        inv_diag_gmres = scratch_inv_diag[:num_vertices].copy()
+        M = LinearOperator((num_vertices, num_vertices), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
+        cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
+        if info == 0 and np.all(np.isfinite(cand)):
+            probs = cand.ravel().copy()
+        else:
+            probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
+                A_work, b_work, atol=1e-5, btol=1e-5
+            )
+            if istop not in (1, 2):
+                return None
+            probs = probs.ravel()
+
+        probs[probs < 0] = 0
+        prob_sum = probs.sum()
+        if prob_sum > 1e-9:
+            probs /= prob_sum
+            return probs
+        return None
+
+
 def _solve_sparse_direct(
     num_vertices: int,
     edges: np.ndarray,
@@ -1020,95 +1409,318 @@ def _solve_sparse_direct(
             probs[-1] = 1.0
             return probs
 
-        data_view = scratch_data[:num_nnz]
-        indices_view = scratch_indices[:num_nnz]
-        indptr_view = scratch_indptr[: num_vertices + 1]
-        diag_view = scratch_diag[:num_vertices]
-        b_work = scratch_b_work[:num_vertices]
-
-        if num_vertices <= 512 and (num_nnz / (num_vertices * num_vertices)) > 0.25:
-            A_work = csr_array(
-                (data_view.copy(), indices_view.copy(), indptr_view.copy()),
-                shape=(num_vertices, num_vertices),
-            )
-            A_work.sum_duplicates()
-            probs, info = _solve_dense_square(A_work, b_work, 1.0)
-            return probs if info == 0 else None
-
-        (
-            scratch_inv_diag,
-            scratch_x,
-            scratch_r,
-            scratch_rtilde,
-            scratch_p,
-            scratch_phat,
-            scratch_v,
-            scratch_shat,
-            scratch_t,
-        ) = _get_bicgstab_scratchpad(num_vertices)
-
-        info = _bicgstab_csr_jacobi_numba(
+        return _solve_aligned_csr_views(
             num_vertices,
-            data_view,
-            indices_view,
-            indptr_view,
-            diag_view,
-            b_work,
-            1e-5,
-            1e-5,
-            min(200, num_vertices),
-            scratch_inv_diag,
-            scratch_x,
-            scratch_r,
-            scratch_rtilde,
-            scratch_p,
-            scratch_phat,
-            scratch_v,
-            scratch_shat,
-            scratch_t,
+            num_nnz,
+            scratch_data[:num_nnz],
+            scratch_indices[:num_nnz],
+            scratch_indptr[: num_vertices + 1],
+            scratch_diag[:num_vertices],
+            scratch_b_work[:num_vertices],
         )
-        if info == 0:
-            probs = scratch_x[:num_vertices].copy()
-            probs[probs < 0] = 0
-            prob_sum = probs.sum()
-            if prob_sum > 1e-9:
-                probs /= prob_sum
-                return probs
-            return None
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            A_work = csr_array(
-                (data_view.copy(), indices_view.copy(), indptr_view.copy()),
-                shape=(num_vertices, num_vertices),
-            )
-            A_work.sum_duplicates()
-
-            if num_vertices <= 512:
-                probs, info = _solve_dense_square(A_work, b_work, 1.0)
-                return probs if info == 0 else None
-
-            inv_diag_gmres = scratch_inv_diag[:num_vertices].copy()
-            M = LinearOperator((num_vertices, num_vertices), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
-            cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
-            if info == 0 and np.all(np.isfinite(cand)):
-                probs = cand.ravel().copy()
-            else:
-                probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
-                    A_work, b_work, atol=1e-5, btol=1e-5
-                )
-                if istop not in (1, 2):
-                    return None
-                probs = probs.ravel()
-
-            probs[probs < 0] = 0
-            prob_sum = probs.sum()
-            if prob_sum > 1e-9:
-                probs /= prob_sum
-                return probs
-            return None
     except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
         return None
+
+
+class PreparedSPN:
+    """Immutable prepared SPN handle that reuses validated graph structure across firing-rate sweeps."""
+
+    __slots__ = (
+        "_vertices",
+        "_edges",
+        "_arc_transitions",
+        "_num_vertices",
+        "_num_places",
+        "_num_edges",
+        "_num_transitions",
+        "_max_arc_transition",
+        "_mapped_idx",
+        "_num_unique_tokens",
+        "_is_sparse",
+        "_csr_indptr",
+        "_csr_indices",
+        "_csr_diag_slot",
+        "_csr_edge_slot",
+        "_csr_num_nnz",
+    )
+
+    def __init__(
+        self,
+        vertices: np.ndarray,
+        edges: np.ndarray,
+        arc_transitions: np.ndarray,
+        num_transitions: int | None,
+        max_arc_transition: int,
+        mapped_idx: np.ndarray,
+        num_unique_tokens: int,
+        is_sparse: bool,
+        csr_indptr: np.ndarray | None,
+        csr_indices: np.ndarray | None,
+        csr_diag_slot: np.ndarray | None,
+        csr_edge_slot: np.ndarray | None,
+        csr_num_nnz: int,
+    ) -> None:
+        self._vertices = vertices
+        self._edges = edges
+        self._arc_transitions = arc_transitions
+        self._num_vertices = int(vertices.shape[0])
+        self._num_places = int(vertices.shape[1])
+        self._num_edges = int(len(edges))
+        self._num_transitions = num_transitions
+        self._max_arc_transition = int(max_arc_transition)
+        self._mapped_idx = mapped_idx
+        self._num_unique_tokens = int(num_unique_tokens)
+        self._is_sparse = bool(is_sparse)
+        self._csr_indptr = csr_indptr
+        self._csr_indices = csr_indices
+        self._csr_diag_slot = csr_diag_slot
+        self._csr_edge_slot = csr_edge_slot
+        self._csr_num_nnz = int(csr_num_nnz)
+
+    @property
+    def num_vertices(self) -> int:
+        return self._num_vertices
+
+    @property
+    def num_places(self) -> int:
+        return self._num_places
+
+    @property
+    def num_edges(self) -> int:
+        return self._num_edges
+
+    @property
+    def num_transitions(self) -> int | None:
+        return self._num_transitions
+
+    @property
+    def is_sparse(self) -> bool:
+        return self._is_sparse
+
+    def solve_with_rates(
+        self, transition_rates: np.ndarray
+    ) -> Tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
+        """Solves the prepared SPN for a firing-rate vector using thread-local scratchpad buffers."""
+        rates_arr = np.asarray(transition_rates, dtype=np.float64)
+        if rates_arr.ndim != 1:
+            raise ValueError("lambda_values must be a 1D array")
+        if self._max_arc_transition >= 0 and len(rates_arr) <= self._max_arc_transition:
+            raise ValueError("arc_transitions contain out-of-range transition indices")
+        if not rates_arr.flags.c_contiguous:
+            rates_arr = np.ascontiguousarray(rates_arr, dtype=np.float64)
+
+        num_vertices = self._num_vertices
+        steady_state_probs: np.ndarray | None = None
+
+        if not self._is_sparse:
+            dense_A_buf, dense_b_buf = _get_dense_state_scratchpad()
+            A_dense = dense_A_buf[: num_vertices * num_vertices].reshape(num_vertices, num_vertices)
+            b_sq = dense_b_buf[:num_vertices]
+            try:
+                probs, marking_density, avg_markings, status = _solve_dense_prepared_numba(
+                    num_vertices,
+                    self._edges,
+                    self._arc_transitions,
+                    rates_arr,
+                    self._vertices,
+                    self._mapped_idx,
+                    self._num_unique_tokens,
+                    A_dense,
+                    b_sq,
+                )
+                if status == 0:
+                    return probs, marking_density, avg_markings, True
+                if status in (-1, 2):
+                    return None, None, None, False
+            except np.linalg.LinAlgError:
+                pass
+
+            try:
+                cand, info = _solve_dense_array(A_dense, b_sq, 1.0)
+                if info == 0 and cand is not None:
+                    steady_state_probs = cand
+            except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
+                pass
+        else:
+            if not np.all(np.isfinite(rates_arr)):
+                return None, None, None, False
+            try:
+                if np.all(rates_arr > 0.0):
+                    if self._csr_num_nnz < 0:
+                        probs = np.zeros(num_vertices, dtype=np.float64)
+                        probs[-1] = 1.0
+                        steady_state_probs = probs
+                    else:
+                        (
+                            _scratch_nnz,
+                            _scratch_indptr,
+                            _scratch_cur,
+                            scratch_data,
+                            _scratch_indices,
+                            scratch_diag,
+                            scratch_b_work,
+                        ) = _get_aligned_csr_scratchpad(num_vertices, self._num_edges)
+
+                        _fill_aligned_csr_values_numba(
+                            num_vertices,
+                            self._edges,
+                            self._arc_transitions,
+                            rates_arr,
+                            self._csr_diag_slot,
+                            self._csr_edge_slot,
+                            scratch_data,
+                            scratch_diag,
+                        )
+
+                        steady_state_probs = _solve_aligned_csr_views(
+                            num_vertices,
+                            self._csr_num_nnz,
+                            scratch_data[: self._csr_num_nnz],
+                            self._csr_indices,
+                            self._csr_indptr,
+                            scratch_diag[:num_vertices],
+                            scratch_b_work[:num_vertices],
+                        )
+                else:
+                    (
+                        scratch_nnz,
+                        scratch_indptr,
+                        scratch_cur,
+                        scratch_data,
+                        scratch_indices,
+                        scratch_diag,
+                        scratch_b_work,
+                    ) = _get_aligned_csr_scratchpad(num_vertices, self._num_edges)
+
+                    num_nnz = _build_aligned_csr_numba(
+                        num_vertices,
+                        self._edges,
+                        self._arc_transitions,
+                        rates_arr,
+                        scratch_nnz,
+                        scratch_indptr,
+                        scratch_cur,
+                        scratch_data,
+                        scratch_indices,
+                        scratch_diag,
+                    )
+
+                    if num_nnz < 0:
+                        probs = np.zeros(num_vertices, dtype=np.float64)
+                        probs[-1] = 1.0
+                        steady_state_probs = probs
+                    else:
+                        steady_state_probs = _solve_aligned_csr_views(
+                            num_vertices,
+                            num_nnz,
+                            scratch_data[:num_nnz],
+                            scratch_indices[:num_nnz],
+                            scratch_indptr[: num_vertices + 1],
+                            scratch_diag[:num_vertices],
+                            scratch_b_work[:num_vertices],
+                        )
+            except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
+                steady_state_probs = None
+
+        if steady_state_probs is None:
+            return None, None, None, False
+
+        if not (steady_state_probs.dtype == np.float64 and steady_state_probs.flags.c_contiguous):
+            steady_state_probs = np.ascontiguousarray(steady_state_probs, dtype=np.float64)
+
+        marking_density, avg_markings = _compute_average_markings_prepared_numba(
+            self._vertices,
+            self._mapped_idx,
+            self._num_unique_tokens,
+            steady_state_probs,
+        )
+        return steady_state_probs, marking_density, avg_markings, True
+
+
+def prepare_stochastic_net(
+    vertices: np.ndarray,
+    edges: np.ndarray,
+    arc_transitions: np.ndarray,
+    num_transitions: int | None = None,
+) -> PreparedSPN:
+    """Validates an SPN reachability graph once and precomputes reusable sweep artifacts."""
+    vertices_raw = np.asarray(vertices)
+    if vertices_raw.ndim != 2 or vertices_raw.size == 0:
+        raise ValueError("vertices must be a non-empty 2D array")
+    if not np.issubdtype(vertices_raw.dtype, np.integer):
+        raise ValueError("vertices must have an integer dtype")
+    if int(np.min(vertices_raw)) < 0:
+        raise ValueError("vertices must not contain negative token counts")
+    max_token = int(np.max(vertices_raw))
+    if max_token > _MAX_TOKEN_LIMIT:
+        raise ValueError(f"vertices max token count exceeds maximum supported limit ({_MAX_TOKEN_LIMIT})")
+
+    vertices_arr = np.array(vertices_raw, dtype=np.int32, order="C", copy=True)
+    num_vertices, num_places = vertices_arr.shape
+
+    if num_transitions is not None:
+        num_transitions_int = int(num_transitions)
+        if num_transitions_int < 0:
+            raise ValueError("num_transitions must be non-negative")
+        dummy_len = num_transitions_int
+        max_arc_hint = -1
+    else:
+        num_transitions_int = None
+        arc_raw = np.asarray(arc_transitions)
+        if arc_raw.ndim == 1 and arc_raw.size > 0 and np.issubdtype(arc_raw.dtype, np.integer):
+            max_arc_hint = int(np.max(arc_raw))
+            dummy_len = max(1, max_arc_hint + 1)
+        else:
+            max_arc_hint = -1
+            dummy_len = 1
+
+    dummy_rates = np.broadcast_to(np.float64(1.0), (dummy_len,))
+    edges_validated, arc_transitions_validated, _ = _validate_state_equation_inputs(
+        num_vertices, edges, arc_transitions, dummy_rates
+    )
+
+    edges_arr = np.array(edges_validated, dtype=np.int32, order="C", copy=True)
+    arc_transitions_arr = np.array(arc_transitions_validated, dtype=np.int32, order="C", copy=True)
+
+    if len(arc_transitions_arr) == 0:
+        max_arc_transition = -1
+    elif max_arc_hint >= 0:
+        max_arc_transition = max_arc_hint
+    else:
+        max_arc_transition = int(np.max(arc_transitions_arr))
+
+    _scratch_avg, scratch_present, scratch_token_idx = _get_avg_markings_scratchpad(num_places, max_token)
+    mapped_idx, num_unique_tokens = _build_token_index_map_numba(
+        vertices_arr, max_token, scratch_present, scratch_token_idx
+    )
+
+    is_sparse = num_vertices > _DENSE_STATE_LIMIT
+    if is_sparse:
+        csr_indptr, csr_indices, csr_diag_slot, csr_edge_slot, csr_num_nnz = _build_aligned_csr_pattern_numba(
+            num_vertices, edges_arr
+        )
+    else:
+        csr_indptr = None
+        csr_indices = None
+        csr_diag_slot = None
+        csr_edge_slot = None
+        csr_num_nnz = 0
+
+    return PreparedSPN(
+        vertices=vertices_arr,
+        edges=edges_arr,
+        arc_transitions=arc_transitions_arr,
+        num_transitions=num_transitions_int,
+        max_arc_transition=max_arc_transition,
+        mapped_idx=mapped_idx,
+        num_unique_tokens=num_unique_tokens,
+        is_sparse=is_sparse,
+        csr_indptr=csr_indptr,
+        csr_indices=csr_indices,
+        csr_diag_slot=csr_diag_slot,
+        csr_edge_slot=csr_edge_slot,
+        csr_num_nnz=csr_num_nnz,
+    )
 
 
 def _run_sgn_task(

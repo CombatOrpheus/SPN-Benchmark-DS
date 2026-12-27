@@ -98,20 +98,24 @@ def _generate_candidate_matrices(base_petri_matrix, config, max_candidates=None)
 
 def _generate_rate_variations(base_variation, num_variations):
     """Generates variations of firing rates for a given Petri net structure."""
-    rate_variations = []
+    if num_variations <= 0:
+        return []
     p_net = base_variation["petri_net"]
     num_trans = (p_net.shape[1] - 1) // 2
     if num_trans == 0:
         return []
 
+    prepared = SPN.prepare_stochastic_net(
+        base_variation["arr_vlist"],
+        base_variation["arr_edge"],
+        base_variation["arr_tranidx"],
+        num_transitions=num_trans,
+    )
+
+    rate_variations = []
     for _ in range(num_variations):
         new_rates = np.random.randint(1, 11, size=num_trans).astype(float)
-        s_probs, m_dens, avg_marks, success = SPN.generate_stochastic_net_task_with_rates(
-            np.asarray(base_variation["arr_vlist"]),
-            np.asarray(base_variation["arr_edge"]),
-            np.asarray(base_variation["arr_tranidx"]),
-            new_rates,
-        )
+        s_probs, m_dens, avg_marks, success = prepared.solve_with_rates(new_rates)
 
         if success:
             new_result = {
@@ -268,18 +272,22 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
 
     if max_attempts is None:
         max_attempts = num_lambda_variations * 10
+    if max_attempts <= 0:
+        return []
+
+    prepared = SPN.prepare_stochastic_net(
+        vertices_int32,
+        edges_int32,
+        arc_transitions_int32,
+        num_transitions=num_transitions,
+    )
 
     lambda_variations = []
     attempts = 0
     while len(lambda_variations) < num_lambda_variations and attempts < max_attempts:
         attempts += 1
         lambda_values = np.random.randint(1, 11, size=num_transitions)
-        probs, density, markings, success = SPN.generate_stochastic_net_task_with_rates(
-            vertices_int32,
-            edges_int32,
-            arc_transitions_int32,
-            lambda_values,
-        )
+        probs, density, markings, success = prepared.solve_with_rates(lambda_values)
         if success:
             result = {
                 "petri_net": petri_net_matrix,
