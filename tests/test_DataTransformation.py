@@ -599,3 +599,59 @@ def test_generate_lambda_variations_benchmark_json_loaded_spn():
 
     _assert_variations_equal(actual, expected)
     assert hoisted_elapsed < baseline_elapsed
+
+
+@pytest.mark.parametrize("num_places,total_tokens", [(3, 2), (5, 6)])
+def test_generate_lambda_variations_validates_graph_once_not_in_loop(num_places, total_tokens):
+    """generate_lambda_variations validates static graph arrays once before the loop and zero times inside."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=num_places, total_tokens=total_tokens)
+
+    with (
+        patch.object(SPN, "_validate_state_equation_inputs", wraps=SPN._validate_state_equation_inputs) as spy_validate,
+        patch.object(SPN, "_run_sgn_task_validated", wraps=SPN._run_sgn_task_validated) as spy_trusted,
+    ):
+        np.random.seed(21)
+        variations = generate_lambda_variations(petri_dict, 8)
+
+    assert len(variations) == 8
+    assert spy_validate.call_count == 1
+    assert spy_trusted.call_count >= 8
+
+    # Out-of-range edges must still raise ValueError at entry
+    bad_dict = dict(petri_dict)
+    bad_edges = [list(e) for e in petri_dict["arr_edge"]]
+    bad_edges[0][1] = len(petri_dict["arr_vlist"]) + 5
+    bad_dict["arr_edge"] = bad_edges
+    with pytest.raises(ValueError, match="edges"):
+        generate_lambda_variations(bad_dict, 3)
+
+
+@pytest.mark.parametrize("num_places,total_tokens", [(3, 2), (5, 6)])
+def test_generate_rate_variations_validates_graph_once_not_in_loop(num_places, total_tokens):
+    """_generate_rate_variations validates static graph arrays once before the loop and zero times inside."""
+    petri_dict = _make_json_loaded_spn_dict(num_places=num_places, total_tokens=total_tokens)
+    base_variation = {
+        "petri_net": np.asarray(petri_dict["petri_net"], dtype=np.int32),
+        "arr_vlist": np.asarray(petri_dict["arr_vlist"], dtype=np.int32),
+        "arr_edge": np.asarray(petri_dict["arr_edge"], dtype=np.int32),
+        "arr_tranidx": np.asarray(petri_dict["arr_tranidx"], dtype=np.int32),
+    }
+
+    with (
+        patch.object(SPN, "_validate_state_equation_inputs", wraps=SPN._validate_state_equation_inputs) as spy_validate,
+        patch.object(SPN, "_run_sgn_task_validated", wraps=SPN._run_sgn_task_validated) as spy_trusted,
+    ):
+        np.random.seed(31)
+        variations = _generate_rate_variations(base_variation, 6)
+
+    assert len(variations) == 6
+    assert spy_validate.call_count == 1
+    assert spy_trusted.call_count == 6
+
+    # Out-of-range arc_transitions must still raise ValueError at entry
+    bad_variation = dict(base_variation)
+    bad_tranidx = base_variation["arr_tranidx"].copy()
+    bad_tranidx[0] = num_places + 5
+    bad_variation["arr_tranidx"] = bad_tranidx
+    with pytest.raises(ValueError, match="arc_transitions"):
+        _generate_rate_variations(bad_variation, 3)
