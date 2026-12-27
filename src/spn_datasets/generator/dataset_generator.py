@@ -155,6 +155,32 @@ def _unpack_samples(packed: Any) -> List[Dict[str, Any]]:
     return [dict(zip(keys, row)) for row in zip(*unpacked_cols)]
 
 
+def validate_dimension_bounds(config: Dict[str, Any]) -> None:
+    """Validates place and transition dimension bounds in a generation configuration.
+
+    Args:
+        config: A dictionary containing generation parameters.
+
+    Raises:
+        ValueError: If minimum place/transition counts are < 1 or maximum < minimum.
+    """
+    min_places = config["minimum_number_of_places"]
+    max_places = config["maximum_number_of_places"]
+    min_transitions = config["minimum_number_of_transitions"]
+    max_transitions = config["maximum_number_of_transitions"]
+
+    if min_places < 1:
+        raise ValueError(f"minimum_number_of_places must be at least 1, got {min_places}.")
+    if min_transitions < 1:
+        raise ValueError(f"minimum_number_of_transitions must be at least 1, got {min_transitions}.")
+    if max_places < min_places:
+        raise ValueError(f"maximum_number_of_places ({max_places}) must be >= minimum_number_of_places ({min_places}).")
+    if max_transitions < min_transitions:
+        raise ValueError(
+            f"maximum_number_of_transitions ({max_transitions}) must be >= minimum_number_of_transitions ({min_transitions})."
+        )
+
+
 class DatasetGenerator:
     """Generates and augments Stochastic Petri Net (SPN) datasets."""
 
@@ -178,6 +204,8 @@ class DatasetGenerator:
                 f"Unknown generation_method '{generation_method}'. "
                 "Expected 'random', 'p_invariant', or 'modular_refinement'."
             )
+
+        validate_dimension_bounds(self.config)
 
         max_attempts = 100
         for _ in range(max_attempts):

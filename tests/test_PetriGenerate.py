@@ -36,6 +36,39 @@ def test_generate_random_petri_net():
     assert np.sum(petri_matrix[:, -1]) > 0  # Should have an initial marking
 
 
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (0, 2),
+        (2, 0),
+        (0, 0),
+        (-1, 2),
+        (2, -1),
+        (-3, -2),
+    ],
+)
+def test_generate_random_petri_net_invalid_dimensions(num_places, num_transitions):
+    """Non-positive dimensions must raise ValueError instead of indexing zero-length arrays."""
+    with pytest.raises(ValueError, match="num_places and num_transitions must be at least 1"):
+        generate_random_petri_net(num_places, num_transitions)
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (1, 1),
+        (1, 3),
+        (3, 1),
+    ],
+)
+def test_generate_random_petri_net_minimal_dimensions(num_places, num_transitions):
+    """Minimal positive dimensions (including total_remaining == 0 for 1x1) succeed cleanly."""
+    petri_matrix = generate_random_petri_net(num_places, num_transitions)
+    assert petri_matrix.shape == (num_places, 2 * num_transitions + 1)
+    assert petri_matrix.dtype == np.int32
+    assert np.sum(petri_matrix[:, -1]) > 0
+
+
 def test_prune_petri_net():
     """Test the pruning of a Petri net."""
     num_places = 10
