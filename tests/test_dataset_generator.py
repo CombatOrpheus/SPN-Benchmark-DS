@@ -360,3 +360,69 @@ class TestDatasetGenerator(unittest.TestCase):
         self.assertEqual(cfg["number_of_parallel_jobs"], 4)
         self.assertEqual(gen.config["number_of_parallel_jobs"], 4)
         self.assertEqual(len(samples), 4)
+
+    @patch("spn_datasets.generator.dataset_generator.Parallel")
+    @patch("spn_datasets.generator.dataset_generator.DatasetGenerator.generate_single_spn")
+    def test_generate_dataset_dispatches_only_petri_net_to_augmentation_workers(self, mock_generate, mock_parallel):
+        """generate_dataset strips unused fields before dispatching samples to augmentation workers."""
+        base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]], dtype=np.int64)
+        rich_sample = {
+            "petri_net": base_net,
+            "arr_vlist": np.zeros((50, 2), dtype=np.int64),
+            "arr_edge": np.zeros((80, 2), dtype=np.int64),
+            "arr_tranidx": np.zeros((80,), dtype=np.int64),
+            "spn_steadypro": np.ones((50,), dtype=np.float64) / 50.0,
+            "spn_mu": 1.25,
+        }
+
+        # Parallel path (n_jobs > 1)
+        dispatched_parallel = []
+
+        def fake_parallel(n_jobs, backend="loky"):
+            def runner(tasks):
+                results = []
+                for fn, args, kwargs in tasks:
+                    if args:
+                        dispatched_parallel.append(args[0])
+                        results.append([{"petri_net": args[0]["petri_net"]}])
+                    else:
+                        results.append(fn(*args, **kwargs))
+                return results
+
+            return runner
+
+        mock_parallel.side_effect = fake_parallel
+        mock_generate.side_effect = [dict(rich_sample), dict(rich_sample)]
+
+        cfg_parallel = dict(self.config)
+        cfg_parallel["number_of_parallel_jobs"] = 4
+        cfg_parallel["enable_transformations"] = True
+        gen_parallel = DatasetGenerator(cfg_parallel)
+        out_parallel = gen_parallel.generate_dataset()
+
+        self.assertEqual(len(out_parallel), 2)
+        self.assertEqual(len(dispatched_parallel), 2)
+        for payload in dispatched_parallel:
+            self.assertEqual(set(payload.keys()), {"petri_net"})
+            np.testing.assert_array_equal(payload["petri_net"], base_net)
+
+        # Sequential path (n_jobs == 1)
+        mock_generate.side_effect = [dict(rich_sample), dict(rich_sample)]
+        dispatched_seq = []
+        cfg_seq = dict(self.config)
+        cfg_seq["number_of_parallel_jobs"] = 1
+        cfg_seq["enable_transformations"] = True
+        gen_seq = DatasetGenerator(cfg_seq)
+
+        with patch.object(
+            DatasetGenerator,
+            "augment_single_spn",
+            side_effect=lambda s: (dispatched_seq.append(s), [{"petri_net": s["petri_net"]}])[1],
+        ):
+            out_seq = gen_seq.generate_dataset()
+
+        self.assertEqual(len(out_seq), 2)
+        self.assertEqual(len(dispatched_seq), 2)
+        for payload in dispatched_seq:
+            self.assertEqual(set(payload.keys()), {"petri_net"})
+            np.testing.assert_array_equal(payload["petri_net"], base_net)

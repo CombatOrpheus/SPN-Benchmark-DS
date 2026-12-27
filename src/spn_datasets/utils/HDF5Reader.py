@@ -25,13 +25,31 @@ class SPNDataReader:
             batch during sequential iteration over packed datasets. Defaults to 64.
         rdcc_nbytes (int, optional): Size in bytes of the HDF5 raw data chunk
             cache used when opening the file. Defaults to 16 MiB.
+        keys (iterable of str, optional): Subset of sample field names to read.
+            When None (default), all available fields are loaded.
     """
 
-    def __init__(self, hdf5_path, batch_size=DEFAULT_BATCH_SIZE, rdcc_nbytes=DEFAULT_RDCC_NBYTES):
+    def __init__(self, hdf5_path, batch_size=DEFAULT_BATCH_SIZE, rdcc_nbytes=DEFAULT_RDCC_NBYTES, keys=None):
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}.")
         if isinstance(rdcc_nbytes, bool) or not isinstance(rdcc_nbytes, int) or rdcc_nbytes < 0:
             raise ValueError(f"rdcc_nbytes must be a non-negative integer, got {rdcc_nbytes!r}.")
+
+        if keys is None:
+            self.keys = None
+            self._keys_set = None
+        else:
+            if isinstance(keys, (str, bytes)):
+                raise TypeError("keys must be an iterable of column names (str), not str or bytes.")
+            try:
+                keys_tuple = tuple(keys)
+            except TypeError as exc:
+                raise TypeError(f"keys must be an iterable of strings, got {type(keys).__name__}.") from exc
+            for k in keys_tuple:
+                if not isinstance(k, str):
+                    raise TypeError(f"All keys must be strings, got {type(k).__name__}.")
+            self.keys = tuple(dict.fromkeys(keys_tuple))
+            self._keys_set = frozenset(self.keys)
 
         self.hdf5_path = hdf5_path
         self.batch_size = batch_size
@@ -71,12 +89,16 @@ class SPNDataReader:
         return 0
 
     @staticmethod
-    def _inspect_packed_file(hf):
+    def _inspect_packed_file(hf, keys=None):
         """
         Classifies packed array fields and scalar fields once, caches h5py.Dataset
         handles, and preloads _ptr, _shapes, and 1D scalar columns into memory.
+
+        When ``keys`` is provided, only datasets for requested keys are inspected
+        and preloaded while dataset length is still computed accurately.
         """
         length = 0
+        length_found = False
         packed_keys = set()
         data_datasets = {}
         ptrs = {}
@@ -90,6 +112,11 @@ class SPNDataReader:
             if key.endswith("_ptr"):
                 base = key[:-4]
                 ptr_bases.add(base)
+                if keys is not None and base not in keys:
+                    if not length_found:
+                        length = hf[key].shape[0] - 1
+                        length_found = True
+                    continue
                 packed_keys.add(base)
                 ptr_arr = hf[key][:]
                 ptrs[base] = ptr_arr
@@ -97,20 +124,35 @@ class SPNDataReader:
                 shape_arr = hf[f"{base}_shapes"][:]
                 shapes[base] = shape_arr
                 length = len(ptr_arr) - 1
+                length_found = True
 
         for key in all_keys:
             if key.endswith("_ptr") or key.endswith("_data") or key.endswith("_shapes"):
                 continue
             if key in ptr_bases:
                 continue
+            if keys is not None and key not in keys:
+                if not length_found:
+                    ds = hf[key]
+                    if ds.ndim > 0:
+                        length = ds.shape[0]
+                        length_found = True
+                continue
             ds = hf[key]
             if ds.ndim > 0:
-                if length == 0:
+                if not length_found:
                     length = ds.shape[0]
+                    length_found = True
                 packed_keys.add(key)
                 scalar_datasets[key] = ds[:] if ds.ndim == 1 else ds
 
         return length, packed_keys, data_datasets, ptrs, shapes, scalar_datasets
+
+    def _read_legacy_sample(self, sample_group):
+        """Reads requested keys (or all keys) from a legacy HDF5 sample group."""
+        if self._keys_set is None:
+            return {key: value[()] for key, value in sample_group.items()}
+        return {key: sample_group[key][()] for key in self.keys if key in sample_group}
 
     def _clear_cache(self):
         self._file = None
@@ -142,7 +184,7 @@ class SPNDataReader:
                     self._ptrs,
                     self._shapes,
                     self._scalar_datasets,
-                ) = self._inspect_packed_file(self._file)
+                ) = self._inspect_packed_file(self._file, keys=self._keys_set)
                 self._shape_tuples_cache = None
         except Exception:
             self._file.close()
@@ -182,7 +224,7 @@ class SPNDataReader:
                     if index < 0 or index >= length:
                         raise IndexError(f"Index {index} out of range (length {length}).")
                     sample_group = hf["dataset_samples"][sample_keys[index]]
-                    return {key: value[()] for key, value in sample_group.items()}
+                    return self._read_legacy_sample(sample_group)
                 else:
                     length = self._get_length_from_file(hf)
                     if index < 0 or index >= length:
@@ -196,7 +238,7 @@ class SPNDataReader:
         if not self._is_packed:
             sample_name = self._sample_keys[index]
             sample_group = self._file["dataset_samples"][sample_name]
-            return {key: value[()] for key, value in sample_group.items()}
+            return self._read_legacy_sample(sample_group)
 
         return self._get_cached_packed_sample(index)
 
@@ -219,17 +261,20 @@ class SPNDataReader:
         """Helper to retrieve a sample from a packed HDF5 file without cached metadata."""
         sample = {}
 
-        # Determine keys dynamically
-        keys = set()
-        for k in hf.keys():
-            if k.endswith("_data"):
-                keys.add(k[:-5])
-            elif k.endswith("_shapes"):
-                keys.add(k[:-7])
-            elif k.endswith("_ptr"):
-                keys.add(k[:-4])
-            else:
-                keys.add(k)
+        if self._keys_set is not None:
+            keys = self.keys
+        else:
+            # Determine keys dynamically
+            keys = set()
+            for k in hf.keys():
+                if k.endswith("_data"):
+                    keys.add(k[:-5])
+                elif k.endswith("_shapes"):
+                    keys.add(k[:-7])
+                elif k.endswith("_ptr"):
+                    keys.add(k[:-4])
+                else:
+                    keys.add(k)
 
         for key in keys:
             if f"{key}_ptr" in hf:
@@ -242,7 +287,7 @@ class SPNDataReader:
                 shape = tuple(hf[f"{key}_shapes"][index])
 
                 sample[key] = data_flat.reshape(shape)
-            elif key in hf:
+            elif key in hf and not key.endswith(("_ptr", "_data", "_shapes")):
                 # Scalar field
                 ds = hf[key]
                 if ds.ndim > 0:
@@ -297,7 +342,7 @@ class SPNDataReader:
                 samples_group = self._file["dataset_samples"]
                 for sample_name in self._sample_keys:
                     sample_group = samples_group[sample_name]
-                    yield {key: value[()] for key, value in sample_group.items()}
+                    yield self._read_legacy_sample(sample_group)
             return
 
         with h5py.File(self.hdf5_path, "r", rdcc_nbytes=self.rdcc_nbytes) as hf:
@@ -305,7 +350,9 @@ class SPNDataReader:
                 samples_group = hf["dataset_samples"]
                 for sample_name in sorted(samples_group.keys()):
                     sample_group = samples_group[sample_name]
-                    yield {key: value[()] for key, value in sample_group.items()}
+                    yield self._read_legacy_sample(sample_group)
             else:
-                length, _, data_datasets, ptrs, shapes, scalar_datasets = self._inspect_packed_file(hf)
+                length, _, data_datasets, ptrs, shapes, scalar_datasets = self._inspect_packed_file(
+                    hf, keys=self._keys_set
+                )
                 yield from self._iter_packed(length, data_datasets, ptrs, shapes, scalar_datasets)

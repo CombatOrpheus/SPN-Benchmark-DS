@@ -244,3 +244,100 @@ def test_augment_data_main_flat_parallelism_preserves_metadata_config():
 
         with SPNDataReader(output_file) as reader:
             assert len(reader) > 0
+
+
+def test_load_dataset_with_and_without_keys_hdf5_and_jsonl():
+    """load_dataset preserves full loads when keys=None and projects columns for HDF5 and JSONL."""
+    import pytest
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        packed_file = os.path.join(tmpdir, "packed.hdf5")
+        legacy_file = os.path.join(tmpdir, "legacy.hdf5")
+        jsonl_file = os.path.join(tmpdir, "samples.jsonl")
+
+        expected_packed = create_dummy_packed_hdf5_dataset(packed_file, num_samples=3)
+        create_dummy_hdf5_dataset(legacy_file, num_samples=2)
+        augment_data.save_dataset(jsonl_file, expected_packed, {"original_data": True})
+
+        # Without keys: JSONL returns all columns
+        full_jsonl = augment_data.load_dataset(jsonl_file)
+        assert len(full_jsonl) == len(expected_packed)
+        assert all(set(s.keys()) == set(expected_packed[0].keys()) for s in full_jsonl)
+
+        # With keys=("petri_net",): packed HDF5, legacy HDF5, and JSONL return only petri_net
+        slim_packed = augment_data.load_dataset(packed_file, keys=("petri_net",))
+        assert len(slim_packed) == len(expected_packed)
+        for actual, expected in zip(slim_packed, expected_packed):
+            assert set(actual.keys()) == {"petri_net"}
+            np.testing.assert_array_equal(actual["petri_net"], expected["petri_net"])
+
+        slim_legacy = augment_data.load_dataset(legacy_file, keys=("petri_net",))
+        assert len(slim_legacy) == 2
+        assert all(set(s.keys()) == {"petri_net"} for s in slim_legacy)
+
+        slim_jsonl = augment_data.load_dataset(jsonl_file, keys=("petri_net",))
+        assert len(slim_jsonl) == len(expected_packed)
+        for actual, expected in zip(slim_jsonl, expected_packed):
+            assert set(actual.keys()) == {"petri_net"}
+            np.testing.assert_array_equal(np.asarray(actual["petri_net"]), expected["petri_net"])
+
+        # Invalid keys on JSONL raises TypeError
+        with pytest.raises(TypeError):
+            augment_data.load_dataset(jsonl_file, keys="petri_net")
+
+
+def test_augment_data_main_loads_and_dispatches_only_petri_net():
+    """augment_data.main reads only petri_net from HDF5 and dispatches slim payloads to workers."""
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_file = os.path.join(tmpdir, "packed_dataset.hdf5")
+        output_file = os.path.join(tmpdir, "augmented_dataset.hdf5")
+        config_file = os.path.join(tmpdir, "aug_config.toml")
+
+        create_dummy_packed_hdf5_dataset(input_file, num_samples=3)
+        config_data = {
+            "number_of_parallel_jobs": 2,
+            "enable_add_edge": True,
+            "enable_rate_variations": False,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 2,
+            "marks_upper_limit": 100,
+        }
+        with open(config_file, "w") as f:
+            toml.dump(config_data, f)
+
+        dispatched_samples = []
+        accessed_datasets = []
+        orig_getitem = h5py.Dataset.__getitem__
+
+        def tracking_getitem(ds, args):
+            accessed_datasets.append(ds.name)
+            return orig_getitem(ds, args)
+
+        def fake_parallel(n_jobs):
+            def runner(tasks):
+                results = []
+                for fn, args, kwargs in tasks:
+                    dispatched_samples.append(args[0])
+                    results.append(fn(*args, **kwargs))
+                return results
+
+            return runner
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
+            ),
+            patch.object(h5py.Dataset, "__getitem__", tracking_getitem),
+            patch("spn_datasets.utils.augment_data.Parallel", side_effect=fake_parallel),
+            patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
+        ):
+            augment_data.main()
+
+        assert len(dispatched_samples) == 3
+        assert all(set(sample.keys()) == {"petri_net"} for sample in dispatched_samples)
+        assert accessed_datasets
+        assert set(accessed_datasets) <= {"/petri_net_ptr", "/petri_net_shapes", "/petri_net_data"}

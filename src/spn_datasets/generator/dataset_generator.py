@@ -126,19 +126,27 @@ class DatasetGenerator:
                 delayed(self.generate_single_spn)() for _ in trange(num_samples)
             )
         valid_samples = [s for s in initial_samples if s is not None]
+        del initial_samples
         print(f"Generated {len(valid_samples)} valid initial samples.")
 
         all_samples = []
         if self.config.get("enable_transformations"):
             print("Augmenting samples...")
+            augmentation_inputs = [
+                {"petri_net": sample["petri_net"]} if isinstance(sample, dict) and "petri_net" in sample else sample
+                for sample in valid_samples
+            ]
+            del valid_samples
             if n_jobs == 1:
-                augmented_lists = [self.augment_single_spn(sample) for sample in tqdm(valid_samples, desc="Augmenting")]
+                augmented_lists = [
+                    self.augment_single_spn(sample) for sample in tqdm(augmentation_inputs, desc="Augmenting")
+                ]
             else:
                 worker_config = {**self.config, "number_of_parallel_jobs": 1}
                 worker_generator = type(self)(worker_config)
                 augmented_lists = Parallel(n_jobs=n_jobs, backend="loky")(
                     delayed(worker_generator.augment_single_spn)(sample)
-                    for sample in tqdm(valid_samples, desc="Augmenting")
+                    for sample in tqdm(augmentation_inputs, desc="Augmenting")
                 )
             for sample_list in augmented_lists:
                 all_samples.extend(sample_list)

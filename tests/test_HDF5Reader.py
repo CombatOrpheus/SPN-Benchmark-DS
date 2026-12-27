@@ -514,3 +514,158 @@ def test_non_context_manager_iter_lazy_shapes_and_edge_cases(tmp_path):
         assert reader._shape_tuples_cache is None
         assert reader._shape_tuples["vec"] == [(2,), (0,), (1,)]
         assert reader._shape_tuples["mat"] == [(0, 2), (2, 2), (0, 2)]
+
+
+@pytest.mark.parametrize("batch_size", [1, 4, 15])
+def test_keys_projection_packed_file(packed_hdf5_path, batch_size):
+    path, _ = packed_hdf5_path
+    full_expected = [_baseline_read_packed_sample(path, i) for i in range(15)]
+    projected_keys = ("petri_net", "label")
+    expected = [{k: s[k] for k in projected_keys} for s in full_expected]
+
+    # Context manager: iteration, random access, and re-entry
+    reader = SPNDataReader(path, batch_size=batch_size, keys=(k for k in ["petri_net", "label", "petri_net"]))
+    assert reader.keys == ("petri_net", "label")
+    with reader:
+        assert len(reader) == 15
+        assert set(reader._data_datasets.keys()) == {"petri_net"}
+        assert set(reader._scalar_datasets.keys()) == {"label"}
+        iter_samples = list(reader)
+        assert len(iter_samples) == 15
+        for i in range(15):
+            _assert_samples_equal(iter_samples[i], expected[i])
+            _assert_samples_equal(reader.get_sample(i), expected[i])
+
+    # Re-entering must preserve keys projection
+    with reader:
+        assert len(reader) == 15
+        _assert_samples_equal(reader.get_sample(0), expected[0])
+
+    # Non-context-manager: iteration and random access
+    reader_noctx = SPNDataReader(path, batch_size=batch_size, keys=projected_keys)
+    assert len(reader_noctx) == 15
+    iter_samples_noctx = list(reader_noctx)
+    assert len(iter_samples_noctx) == 15
+    for i in range(15):
+        _assert_samples_equal(iter_samples_noctx[i], expected[i])
+        _assert_samples_equal(reader_noctx.get_sample(i), expected[i])
+
+
+def test_keys_projection_legacy_file(legacy_hdf5_path):
+    path, full_expected = legacy_hdf5_path
+    expected = [{"petri_net": s["petri_net"]} for s in full_expected]
+
+    with SPNDataReader(path, keys=["petri_net", "missing_field"]) as reader:
+        assert len(reader) == len(expected)
+        iter_samples = list(reader)
+        assert len(iter_samples) == len(expected)
+        for i in range(len(expected)):
+            _assert_samples_equal(iter_samples[i], expected[i])
+            _assert_samples_equal(reader.get_sample(i), expected[i])
+
+    reader_noctx = SPNDataReader(path, keys=["petri_net", "missing_field"])
+    assert len(reader_noctx) == len(expected)
+    iter_samples_noctx = list(reader_noctx)
+    for i in range(len(expected)):
+        _assert_samples_equal(iter_samples_noctx[i], expected[i])
+        _assert_samples_equal(reader_noctx.get_sample(i), expected[i])
+
+
+def test_keys_projection_edge_cases(tmp_path, packed_hdf5_path):
+    packed_path, _ = packed_hdf5_path
+
+    # Missing keys, empty keys, internal suffix names, and 0-d datasets on packed file
+    with SPNDataReader(packed_path, keys=["does_not_exist", "petri_net_data", "scalar_meta_0d"]) as reader:
+        assert len(reader) == 15
+        assert list(reader) == [{} for _ in range(15)]
+        assert reader.get_sample(0) == {}
+        with pytest.raises(IndexError):
+            reader.get_sample(15)
+
+    reader_noctx_missing = SPNDataReader(packed_path, keys=["does_not_exist", "petri_net_data", "scalar_meta_0d"])
+    assert len(reader_noctx_missing) == 15
+    assert reader_noctx_missing.get_sample(0) == {}
+    assert list(reader_noctx_missing) == [{} for _ in range(15)]
+
+    with SPNDataReader(packed_path, keys=[]) as reader:
+        assert len(reader) == 15
+        assert list(reader) == [{} for _ in range(15)]
+        assert reader.get_sample(3) == {}
+
+    # Empty HDF5 file with keys
+    empty_path = tmp_path / "empty_keys.hdf5"
+    with h5py.File(empty_path, "w"):
+        pass
+
+    with SPNDataReader(empty_path, keys=["petri_net"]) as reader:
+        assert len(reader) == 0
+        assert list(reader) == []
+        with pytest.raises(IndexError):
+            reader.get_sample(0)
+
+    # Scalar-only packed file with keys (existing and missing)
+    scalar_path = tmp_path / "scalar_only_keys.hdf5"
+    with h5py.File(scalar_path, "w") as hf:
+        hf.create_dataset("a", data=np.arange(5, dtype=np.int64))
+        hf.create_dataset("b", data=[f"s_{i}" for i in range(5)], dtype=h5py.string_dtype(encoding="utf-8"))
+
+    with SPNDataReader(scalar_path, batch_size=2, keys=["b"]) as reader:
+        assert len(reader) == 5
+        assert list(reader) == [{"b": f"s_{i}"} for i in range(5)]
+        assert reader.get_sample(2) == {"b": "s_2"}
+
+    with SPNDataReader(scalar_path, batch_size=2, keys=["missing"]) as reader:
+        assert len(reader) == 5
+        assert list(reader) == [{} for _ in range(5)]
+
+
+@pytest.mark.parametrize("bad_keys", ["petri_net", b"petri_net", 123, ["petri_net", 42], [None], [b"petri_net"]])
+def test_invalid_keys_validation(packed_hdf5_path, bad_keys):
+    path, _ = packed_hdf5_path
+    with pytest.raises(TypeError):
+        SPNDataReader(path, keys=bad_keys)
+
+
+def test_keys_projection_zero_hdf5_reads_on_unused_columns(packed_hdf5_path, legacy_hdf5_path):
+    packed_path, _ = packed_hdf5_path
+    legacy_path, _ = legacy_hdf5_path
+
+    orig_getitem = h5py.Dataset.__getitem__
+    accessed = []
+
+    def tracking_getitem(ds, args):
+        accessed.append(ds.name)
+        return orig_getitem(ds, args)
+
+    # Packed file: __enter__, __iter__, and get_sample inside context manager
+    with patch.object(h5py.Dataset, "__getitem__", tracking_getitem):
+        with SPNDataReader(packed_path, batch_size=4, keys=["petri_net"]) as reader:
+            assert len(reader) == 15
+            iter_samples = list(reader)
+            assert len(iter_samples) == 15
+            assert all(set(s.keys()) == {"petri_net"} for s in iter_samples)
+            s0 = reader.get_sample(0)
+            assert set(s0.keys()) == {"petri_net"}
+
+    assert accessed
+    assert set(accessed) <= {"/petri_net_ptr", "/petri_net_shapes", "/petri_net_data"}
+
+    # Packed file: non-context-manager __iter__ and get_sample
+    accessed.clear()
+    with patch.object(h5py.Dataset, "__getitem__", tracking_getitem):
+        reader_noctx = SPNDataReader(packed_path, batch_size=4, keys=["petri_net"])
+        assert len(list(reader_noctx)) == 15
+        assert set(reader_noctx.get_sample(1).keys()) == {"petri_net"}
+
+    assert accessed
+    assert set(accessed) <= {"/petri_net_ptr", "/petri_net_shapes", "/petri_net_data"}
+
+    # Legacy file: __enter__, __iter__, and get_sample
+    accessed.clear()
+    with patch.object(h5py.Dataset, "__getitem__", tracking_getitem):
+        with SPNDataReader(legacy_path, keys=["petri_net"]) as reader:
+            assert len(list(reader)) == 6
+            assert set(reader.get_sample(0).keys()) == {"petri_net"}
+
+    assert accessed
+    assert all(name.endswith("/petri_net") for name in accessed)
