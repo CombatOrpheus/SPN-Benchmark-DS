@@ -289,6 +289,14 @@ def _bfs_core(
     num_transitions = pre_matrix.shape[1]
     num_used_ptr[0] = 0
 
+    initial_exceeds_limit = False
+    for p in range(num_places):
+        val = initial_marking[p]
+        if val < 0:
+            raise ValueError("initial marking must not contain negative token counts")
+        if np.int64(val) > np.int64(place_upper_limit):
+            initial_exceeds_limit = True
+
     _extract_sparse_transitions(
         pre_matrix,
         post_matrix,
@@ -299,12 +307,6 @@ def _bfs_core(
         change_places,
         change_deltas,
     )
-
-    initial_exceeds_limit = False
-    for p in range(num_places):
-        if np.int64(initial_marking[p]) > np.int64(place_upper_limit):
-            initial_exceeds_limit = True
-            break
 
     marking_index_counter = 0
     visited_markings_array[0] = initial_marking
@@ -531,8 +533,6 @@ def generate_reachability_graph(
     pre_matrix = incidence_matrix[:, :num_transitions]
     post_matrix = incidence_matrix[:, num_transitions:-1]
     initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int32)
-    if np.any(initial_marking < 0):
-        raise ValueError("initial marking must not contain negative token counts")
 
     num_places = initial_marking.shape[0]
     (
