@@ -5,7 +5,7 @@ variations of a given Petri net structure and its firing rates.
 
 import multiprocessing
 import numpy as np
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, effective_n_jobs
 from spn_datasets.generator import SPN
 
 DEFAULT_MIN_PARALLEL_CANDIDATES = 200
@@ -162,6 +162,7 @@ def generate_petri_net_variations(petri_matrix, config):
         return []
 
     parallel_jobs = config.get("number_of_parallel_jobs", 1)
+    effective_jobs = effective_n_jobs(parallel_jobs)
     min_parallel_candidates = config.get("min_parallel_candidates", DEFAULT_MIN_PARALLEL_CANDIDATES)
     if min_parallel_candidates is None:
         min_parallel_candidates = DEFAULT_MIN_PARALLEL_CANDIDATES
@@ -173,7 +174,22 @@ def generate_petri_net_variations(petri_matrix, config):
 
     all_augmented_data = []
 
-    use_sequential = parallel_jobs == 1 or len(candidate_matrices) < min_parallel_candidates or _is_worker_process()
+    variations_per_structure = 1 + (num_rate_variations if (enable_rate_variations and num_rate_variations > 0) else 0)
+    initial_batch_size = (
+        min(
+            len(candidate_matrices),
+            max(1, (max_transforms + variations_per_structure - 1) // variations_per_structure),
+        )
+        if max_transforms is not None
+        else len(candidate_matrices)
+    )
+
+    use_sequential = (
+        effective_jobs <= 1
+        or len(candidate_matrices) < min_parallel_candidates
+        or initial_batch_size < min_parallel_candidates
+        or _is_worker_process()
+    )
     if use_sequential:
         # Bolt Optimization: Avoid Joblib overhead for sequential execution and stop
         # evaluating candidates/rates as soon as maximum_transformations_per_sample is met.
@@ -214,31 +230,34 @@ def generate_petri_net_variations(petri_matrix, config):
 
     # Bounded parallel mode: dispatch candidate matrices in batches sized from
     # the remaining budget divided by expected variations per valid structure.
-    variations_per_structure = 1 + (num_rate_variations if (enable_rate_variations and num_rate_variations > 0) else 0)
     idx = 0
     total_candidates = len(candidate_matrices)
-    while idx < total_candidates and len(all_augmented_data) < max_transforms:
-        remaining = max_transforms - len(all_augmented_data)
-        batch_size = max(1, (remaining + variations_per_structure - 1) // variations_per_structure)
-        batch = candidate_matrices[idx : idx + batch_size]
-        idx += len(batch)
+    with Parallel(n_jobs=parallel_jobs) as parallel:
+        while idx < total_candidates and len(all_augmented_data) < max_transforms:
+            remaining = max_transforms - len(all_augmented_data)
+            batch_size = max(1, (remaining + variations_per_structure - 1) // variations_per_structure)
+            batch = candidate_matrices[idx : idx + batch_size]
+            idx += len(batch)
 
-        results = Parallel(n_jobs=parallel_jobs)(
-            delayed(SPN.filter_spn)(matrix, place_bound, marks_lower, marks_upper) for matrix in batch
-        )
-        for res, success in results:
-            if not success:
-                continue
-            if len(all_augmented_data) >= max_transforms:
-                break
-            all_augmented_data.append(res)
-            if len(all_augmented_data) >= max_transforms:
-                break
-            if enable_rate_variations and num_rate_variations > 0:
-                rate_budget = min(num_rate_variations, max_transforms - len(all_augmented_data))
-                if rate_budget > 0:
-                    rate_variations = _generate_rate_variations(res, rate_budget)
-                    all_augmented_data.extend(rate_variations[:rate_budget])
+            if len(batch) < min_parallel_candidates:
+                results = [SPN.filter_spn(matrix, place_bound, marks_lower, marks_upper) for matrix in batch]
+            else:
+                results = parallel(
+                    delayed(SPN.filter_spn)(matrix, place_bound, marks_lower, marks_upper) for matrix in batch
+                )
+            for res, success in results:
+                if not success:
+                    continue
+                if len(all_augmented_data) >= max_transforms:
+                    break
+                all_augmented_data.append(res)
+                if len(all_augmented_data) >= max_transforms:
+                    break
+                if enable_rate_variations and num_rate_variations > 0:
+                    rate_budget = min(num_rate_variations, max_transforms - len(all_augmented_data))
+                    if rate_budget > 0:
+                        rate_variations = _generate_rate_variations(res, rate_budget)
+                        all_augmented_data.extend(rate_variations[:rate_budget])
 
     return all_augmented_data
 

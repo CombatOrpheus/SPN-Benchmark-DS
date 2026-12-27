@@ -231,15 +231,22 @@ def test_generate_petri_net_variations_parallel_bounded_batches(
     """Parallel mode dispatches bounded batches instead of all candidates at once."""
     batch_sizes = []
 
-    def fake_parallel(n_jobs):
-        def runner(tasks):
+    class FakeParallel:
+        def __init__(self, n_jobs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def __call__(self, tasks):
             task_list = list(tasks)
             batch_sizes.append(len(task_list))
             return [fn(*args, **kwargs) for fn, args, kwargs in task_list]
 
-        return runner
-
-    mock_parallel.side_effect = fake_parallel
+    mock_parallel.side_effect = FakeParallel
     mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
     mock_prepared = MagicMock()
     mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
@@ -263,9 +270,124 @@ def test_generate_petri_net_variations_parallel_bounded_batches(
 
     assert len(variations) == 5
     assert batch_sizes == [2]
+    assert mock_parallel.call_count == 1
     assert mock_filter_spn.call_count == 2
     assert mock_prepare.call_count == 1
     assert mock_prepared.solve_with_rates.call_count == 3
+
+
+@patch("spn_datasets.generator.DataTransformation.effective_n_jobs", return_value=1)
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.filter_spn")
+def test_generate_petri_net_variations_effective_jobs_one_runs_sequentially(
+    mock_filter_spn, mock_parallel, mock_eff_jobs, base_petri_matrix
+):
+    """When effective_n_jobs resolves to <= 1, generate_petri_net_variations stays sequential."""
+    mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_add_token": True,
+        "number_of_parallel_jobs": 4,
+        "min_parallel_candidates": 1,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 10
+    mock_parallel.assert_not_called()
+    assert mock_filter_spn.call_count == 10
+
+
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+@patch("spn_datasets.generator.SPN.filter_spn")
+@patch("spn_datasets.generator.DataTransformation._generate_candidate_matrices")
+def test_generate_petri_net_variations_bounded_small_batch_creates_zero_pools(
+    mock_gen_candidates, mock_filter_spn, mock_prepare, mock_parallel, base_petri_matrix
+):
+    """Bounded mode with 250 candidates, max=30, rates=5, n_jobs=4 creates zero Parallel pools."""
+    mock_gen_candidates.return_value = [base_petri_matrix.copy() for _ in range(250)]
+    mock_filter_spn.side_effect = lambda m, *args: (_make_fake_filter_result(m), True)
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
+
+    config = {
+        "enable_add_edge": True,
+        "enable_delete_edge": True,
+        "enable_rate_variations": True,
+        "num_rate_variations_per_structure": 5,
+        "max_candidates_per_structure": 250,
+        "maximum_transformations_per_sample": 30,
+        "number_of_parallel_jobs": 4,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 30
+    mock_parallel.assert_not_called()
+    assert mock_filter_spn.call_count == 5
+
+
+@patch("spn_datasets.generator.DataTransformation.Parallel")
+@patch("spn_datasets.generator.SPN.prepare_stochastic_net")
+@patch("spn_datasets.generator.SPN.filter_spn")
+@patch("spn_datasets.generator.DataTransformation._generate_candidate_matrices")
+def test_generate_petri_net_variations_bounded_parallel_reuses_single_pool_and_serializes_tail(
+    mock_gen_candidates, mock_filter_spn, mock_prepare, mock_parallel, base_petri_matrix
+):
+    """Bounded parallel mode instantiates Parallel once and runs tail batches below threshold sequentially."""
+    mock_gen_candidates.return_value = [base_petri_matrix.copy() for _ in range(15)]
+
+    # First 5 candidates: 3 succeed (yielding 3 * 2 = 6 variations), 2 fail -> remaining = 4 -> next batch_size = 2 (< 4)
+    # Next 2 candidates (tail batch): both succeed (yielding 2 * 2 = 4 variations) -> total = 10
+    outcomes = [True, False, True, False, True, True, True]
+    call_idx = {"i": 0}
+
+    def fake_filter(m, *args):
+        ok = outcomes[call_idx["i"]]
+        call_idx["i"] += 1
+        return (_make_fake_filter_result(m), ok) if ok else ({}, False)
+
+    mock_filter_spn.side_effect = fake_filter
+    mock_prepared = MagicMock()
+    mock_prepared.solve_with_rates.return_value = (np.array([1.0]), np.array([1.0]), np.array([1.0]), True)
+    mock_prepare.return_value = mock_prepared
+
+    parallel_batch_sizes = []
+
+    class FakeParallel:
+        def __init__(self, n_jobs):
+            self.n_jobs = n_jobs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def __call__(self, tasks):
+            task_list = list(tasks)
+            parallel_batch_sizes.append(len(task_list))
+            return [fn(*args, **kwargs) for fn, args, kwargs in task_list]
+
+    mock_parallel.side_effect = FakeParallel
+
+    config = {
+        "enable_add_edge": True,
+        "enable_rate_variations": True,
+        "num_rate_variations_per_structure": 1,
+        "max_candidates_per_structure": 15,
+        "maximum_transformations_per_sample": 10,
+        "min_parallel_candidates": 4,
+        "number_of_parallel_jobs": 2,
+    }
+    variations = generate_petri_net_variations(base_petri_matrix, config)
+
+    assert len(variations) == 10
+    assert mock_parallel.call_count == 1
+    assert parallel_batch_sizes == [5]
+    assert mock_filter_spn.call_count == 7
 
 
 def test_generate_candidate_matrices_shuffles_uniformly_below_max_candidates(base_petri_matrix):
