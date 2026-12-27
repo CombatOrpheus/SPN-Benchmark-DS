@@ -72,6 +72,51 @@ def _validate_state_equation_inputs(
     return edges_arr, arc_transitions_arr, lambda_values_arr
 
 
+def _validate_vertices(vertices: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Validates a non-empty 2D integer vertices array with non-negative tokens within _MAX_TOKEN_LIMIT."""
+    vertices_arr = np.asarray(vertices)
+    if vertices_arr.ndim != 2 or vertices_arr.size == 0:
+        raise ValueError("vertices must be a non-empty 2D array")
+    if not np.issubdtype(vertices_arr.dtype, np.integer):
+        raise ValueError("vertices must have an integer dtype")
+    if int(np.min(vertices_arr)) < 0:
+        raise ValueError("vertices must not contain negative token counts")
+    max_token = int(np.max(vertices_arr))
+    if max_token > _MAX_TOKEN_LIMIT:
+        raise ValueError(f"vertices max token count exceeds maximum supported limit ({_MAX_TOKEN_LIMIT})")
+    vertices_int32 = vertices_arr if vertices_arr.dtype == np.int32 else vertices_arr.astype(np.int32)
+    return vertices_int32, max_token
+
+
+def _validate_graph_for_rate_sweep(
+    vertices: np.ndarray,
+    edges: np.ndarray,
+    arc_transitions: np.ndarray,
+    num_transitions: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Validates static reachability-graph arrays once before solving multiple firing-rate vectors."""
+    vertices_arr, max_token = _validate_vertices(vertices)
+    dummy_rates = np.ones(num_transitions, dtype=np.float64)
+    edges_arr, arc_transitions_arr, _ = _validate_state_equation_inputs(
+        len(vertices_arr), edges, arc_transitions, dummy_rates
+    )
+    return vertices_arr, edges_arr, arc_transitions_arr, max_token
+
+
+def _validate_transition_rates(
+    transition_rates: np.ndarray,
+    num_edges: int,
+    min_rates: int,
+) -> np.ndarray:
+    """Validates only the per-iteration firing-rate vector against a pre-validated graph."""
+    rates_arr = np.asarray(transition_rates, dtype=np.float64)
+    if rates_arr.ndim != 1:
+        raise ValueError("lambda_values must be a 1D array")
+    if num_edges > 0 and len(rates_arr) < min_rates:
+        raise ValueError("arc_transitions contain out-of-range transition indices")
+    return rates_arr
+
+
 def _get_dense_state_scratchpad():
     if not hasattr(_spn_scratchpad, "dense_A"):
         _spn_scratchpad.dense_A = np.empty(_DENSE_STATE_LIMIT * _DENSE_STATE_LIMIT, dtype=np.float64)
@@ -632,6 +677,27 @@ def _compute_average_markings_core(
     return marking_density_matrix, num_unique_tokens
 
 
+def _compute_average_markings_validated(
+    vertices_arr: np.ndarray,
+    probs_arr: np.ndarray,
+    max_token: int | None = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Trusted internal helper: computes marking density and average markings on pre-validated arrays."""
+    if max_token is None:
+        max_token = int(np.max(vertices_arr))
+        if max_token > _MAX_TOKEN_LIMIT:
+            raise ValueError(f"vertices max token count exceeds maximum supported limit ({_MAX_TOKEN_LIMIT})")
+
+    scratch_avg, scratch_present, scratch_token_idx = _get_avg_markings_scratchpad(vertices_arr.shape[1], max_token)
+
+    marking_density_matrix, _ = _compute_average_markings_core(
+        vertices_arr, probs_arr, scratch_avg, scratch_present, scratch_token_idx, max_token
+    )
+
+    avg_tokens_per_place = scratch_avg[: vertices_arr.shape[1]].copy()
+    return marking_density_matrix, avg_tokens_per_place
+
+
 def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     vertices_arr = np.asarray(vertices)
     if vertices_arr.ndim != 2 or vertices_arr.size == 0:
@@ -651,14 +717,7 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
     if max_token > _MAX_TOKEN_LIMIT:
         raise ValueError(f"vertices max token count exceeds maximum supported limit ({_MAX_TOKEN_LIMIT})")
 
-    scratch_avg, scratch_present, scratch_token_idx = _get_avg_markings_scratchpad(vertices_arr.shape[1], max_token)
-
-    marking_density_matrix, _ = _compute_average_markings_core(
-        vertices_arr, probs_arr, scratch_avg, scratch_present, scratch_token_idx, max_token
-    )
-
-    avg_tokens_per_place = scratch_avg[: vertices_arr.shape[1]].copy()
-    return marking_density_matrix, avg_tokens_per_place
+    return _compute_average_markings_validated(vertices_arr, probs_arr, max_token)
 
 
 @numba.njit(
@@ -1366,16 +1425,19 @@ def _solve_sparse_direct(
     arc_transitions: np.ndarray,
     transition_rates: np.ndarray,
 ) -> np.ndarray | None:
-    """Assembles a row-aligned CSR system in scratchpad buffers and solves directly for steady-state probabilities."""
-    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
-        num_vertices, edges, arc_transitions, transition_rates
-    )
+    """Assembles a row-aligned CSR system in scratchpad buffers and solves directly for steady-state probabilities.
+
+    Caller must pass pre-validated graph indices and transition rates.
+    """
+    edges_arr = edges
+    arc_transitions_arr = arc_transitions
+    rates_arr = transition_rates
     try:
-        if not edges_arr.flags.c_contiguous:
+        if not (edges_arr.dtype == np.int32 and edges_arr.flags.c_contiguous):
             edges_arr = np.ascontiguousarray(edges_arr, dtype=np.int32)
-        if not arc_transitions_arr.flags.c_contiguous:
+        if not (arc_transitions_arr.dtype == np.int32 and arc_transitions_arr.flags.c_contiguous):
             arc_transitions_arr = np.ascontiguousarray(arc_transitions_arr, dtype=np.int32)
-        if not rates_arr.flags.c_contiguous:
+        if not (rates_arr.dtype == np.float64 and rates_arr.flags.c_contiguous):
             rates_arr = np.ascontiguousarray(rates_arr, dtype=np.float64)
 
         if not np.all(np.isfinite(rates_arr)):
@@ -1723,19 +1785,13 @@ def prepare_stochastic_net(
     )
 
 
-def _run_sgn_task(
-    vertices, edges, arc_transitions, transition_rates
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Helper to run a single SGN task."""
-    vertices_raw = np.asarray(vertices)
-    if vertices_raw.size == 0:
-        return None, None, None, False
-
-    vertices_np = vertices_raw if vertices_raw.dtype == np.int32 else np.asarray(vertices_raw, dtype=np.int32)
-    num_vertices = len(vertices_np)
-    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
-        num_vertices, edges, arc_transitions, transition_rates
-    )
+def _solve_steady_state_validated(
+    num_vertices: int,
+    edges_arr: np.ndarray,
+    arc_transitions_arr: np.ndarray,
+    rates_arr: np.ndarray,
+) -> np.ndarray | None:
+    """Trusted internal helper: solves steady-state probabilities on pre-validated graph arrays and rates."""
     steady_state_probs = None
 
     if num_vertices <= _DENSE_STATE_LIMIT:
@@ -1754,6 +1810,44 @@ def _run_sgn_task(
             pass
     else:
         steady_state_probs = _solve_sparse_direct(num_vertices, edges_arr, arc_transitions_arr, rates_arr)
+
+    return steady_state_probs
+
+
+def _run_sgn_task_validated(
+    vertices_np: np.ndarray,
+    edges_arr: np.ndarray,
+    arc_transitions_arr: np.ndarray,
+    rates_arr: np.ndarray,
+    max_token: int | None = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Trusted internal helper: runs a single SGN task on pre-validated int32 graph arrays and float64 rates."""
+    steady_state_probs = _solve_steady_state_validated(len(vertices_np), edges_arr, arc_transitions_arr, rates_arr)
+    if steady_state_probs is None:
+        return None, None, None, False
+
+    marking_density, avg_markings = _compute_average_markings_validated(
+        vertices_np,
+        np.asarray(steady_state_probs, dtype=np.float64),
+        max_token=max_token,
+    )
+    return steady_state_probs, marking_density, avg_markings, True
+
+
+def _run_sgn_task(
+    vertices, edges, arc_transitions, transition_rates
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Helper to run a single SGN task with full boundary validation."""
+    vertices_raw = np.asarray(vertices)
+    if vertices_raw.size == 0:
+        return None, None, None, False
+
+    vertices_np = vertices_raw if vertices_raw.dtype == np.int32 else np.asarray(vertices_raw, dtype=np.int32)
+    num_vertices = len(vertices_np)
+    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
+        num_vertices, edges, arc_transitions, transition_rates
+    )
+    steady_state_probs = _solve_steady_state_validated(num_vertices, edges_arr, arc_transitions_arr, rates_arr)
 
     if steady_state_probs is None:
         return None, None, None, False
@@ -1990,6 +2084,51 @@ def _compute_qualitative_properties_core(
     return is_deadlock_free, is_reversible, is_safe, max_tokens
 
 
+def _compute_qualitative_properties_validated(
+    vertices_arr: np.ndarray,
+    edges_arr: np.ndarray,
+) -> Dict[str, Any]:
+    """Trusted internal helper: computes qualitative properties on pre-validated int32 graph arrays."""
+    if vertices_arr.size == 0:
+        return {
+            "is_deadlock_free": False,
+            "is_reversible": False,
+            "is_safe": False,
+            "max_tokens": 0,
+        }
+
+    # ⚡ Bolt Optimization: Replace Python `set()` and `deque` based property calculations
+    # with a Numba compiled core function that uses flat adjacency arrays and integer queues.
+
+    (
+        scratch_seen,
+        scratch_edge_counts,
+        scratch_adj_t,
+        scratch_adj_ptr,
+        scratch_current_idx,
+        scratch_visited,
+        scratch_queue,
+    ) = _get_qualitative_scratchpad(len(vertices_arr), len(edges_arr))
+    is_deadlock_free, is_reversible, is_safe, max_tokens = _compute_qualitative_properties_core(
+        vertices_arr,
+        edges_arr,
+        scratch_seen,
+        scratch_edge_counts,
+        scratch_adj_t,
+        scratch_adj_ptr,
+        scratch_current_idx,
+        scratch_visited,
+        scratch_queue,
+    )
+
+    return {
+        "is_deadlock_free": bool(is_deadlock_free),
+        "is_reversible": bool(is_reversible),
+        "is_safe": bool(is_safe),
+        "max_tokens": max_tokens,
+    }
+
+
 def compute_qualitative_properties(
     vertices: np.ndarray,
     edges: np.ndarray,
@@ -2029,36 +2168,35 @@ def compute_qualitative_properties(
     # Ensure types for Numba signature match (zero-copy when already np.int32)
     vertices_arr = vertices_raw if vertices_raw.dtype == np.int32 else vertices_raw.astype(np.int32)
 
-    # ⚡ Bolt Optimization: Replace Python `set()` and `deque` based property calculations
-    # with a Numba compiled core function that uses flat adjacency arrays and integer queues.
+    return _compute_qualitative_properties_validated(vertices_arr, edges_arr)
 
-    (
-        scratch_seen,
-        scratch_edge_counts,
-        scratch_adj_t,
-        scratch_adj_ptr,
-        scratch_current_idx,
-        scratch_visited,
-        scratch_queue,
-    ) = _get_qualitative_scratchpad(len(vertices_arr), len(edges_arr))
-    is_deadlock_free, is_reversible, is_safe, max_tokens = _compute_qualitative_properties_core(
-        vertices_arr,
-        edges_arr,
-        scratch_seen,
-        scratch_edge_counts,
-        scratch_adj_t,
-        scratch_adj_ptr,
-        scratch_current_idx,
-        scratch_visited,
-        scratch_queue,
-    )
 
-    return {
-        "is_deadlock_free": bool(is_deadlock_free),
-        "is_reversible": bool(is_reversible),
-        "is_safe": bool(is_safe),
-        "max_tokens": max_tokens,
+def _create_spn_result_dict_validated(
+    petri_net_matrix,
+    vertices_arr,
+    edges_arr,
+    arc_transitions_arr,
+    firing_rates,
+    steady_state_probs,
+    marking_densities,
+    average_markings,
+) -> Dict[str, Any]:
+    """Trusted internal helper: builds an SPN result dict from pre-validated int32 graph arrays."""
+    result = {
+        "petri_net": petri_net_matrix,
+        "arr_vlist": vertices_arr,
+        "arr_edge": edges_arr,
+        "arr_tranidx": arc_transitions_arr,
+        "spn_labda": firing_rates,
+        "spn_steadypro": steady_state_probs,
+        "spn_markdens": marking_densities,
+        "spn_allmus": average_markings,
+        "spn_mu": float(average_markings.sum()),
     }
+
+    qual_props = _compute_qualitative_properties_validated(vertices_arr, edges_arr)
+    result.update(qual_props)
+    return result
 
 
 def _create_spn_result_dict(
@@ -2072,10 +2210,22 @@ def _create_spn_result_dict(
     average_markings,
 ) -> Dict[str, Any]:
     """Creates a dictionary for SPN results."""
-    arr_vlist = np.asarray(vertices, dtype=np.int32)
-    arr_edge = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
+    arr_vlist = (
+        vertices
+        if isinstance(vertices, np.ndarray) and vertices.dtype == np.int32
+        else np.asarray(vertices, dtype=np.int32)
+    )
+    arr_edge = (
+        edges
+        if isinstance(edges, np.ndarray) and edges.dtype == np.int32 and edges.size > 0
+        else (np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32))
+    )
     arr_tranidx = (
-        np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
+        arc_transitions
+        if isinstance(arc_transitions, np.ndarray) and arc_transitions.dtype == np.int32 and arc_transitions.size > 0
+        else (
+            np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
+        )
     )
     result = {
         "petri_net": petri_net_matrix,
@@ -2126,13 +2276,8 @@ def filter_spn(
     if not is_bounded or vertices.size == 0 or len(vertices) < marks_lower_limit:
         return {}, False
 
-    (
-        probs,
-        density,
-        markings,
-        rates,
-        success,
-    ) = generate_stochastic_net_task(vertices, edges, arc_transitions, num_transitions)
+    rates = np.random.randint(1, 11, size=num_transitions).astype(np.float64)
+    probs, density, markings, success = _run_sgn_task_validated(vertices, edges, arc_transitions, rates)
 
     if not success:
         return {}, False
@@ -2144,7 +2289,9 @@ def filter_spn(
         return {}, False
 
     return (
-        _create_spn_result_dict(petri_net_matrix, vertices, edges, arc_transitions, rates, probs, density, markings),
+        _create_spn_result_dict_validated(
+            petri_net_matrix, vertices, edges, arc_transitions, rates, probs, density, markings
+        ),
         True,
     )
 
@@ -2158,30 +2305,29 @@ def get_spn_info(
 ) -> Tuple[Dict[str, Any], bool]:
     """Retrieves SPN info for a given structure and rates."""
     petri_net_matrix = np.asarray(petri_net_matrix)  # Ensure it's a numpy array
-    vertices = np.asarray(vertices, dtype=np.int32)
-    edges = np.asarray(edges, dtype=np.int32)
-    arc_transitions = np.asarray(arc_transitions, dtype=np.int32)
-    transition_rates = np.asarray(transition_rates)
-    if not is_connected(petri_net_matrix) or vertices.size == 0:
+    vertices_raw = np.asarray(vertices)
+    if not is_connected(petri_net_matrix) or vertices_raw.size == 0:
         return {}, False
 
-    (
-        probs,
-        density,
-        markings,
-        success,
-    ) = generate_stochastic_net_task_with_rates(vertices, edges, arc_transitions, transition_rates)
+    vertices_arr, max_token = _validate_vertices(vertices_raw)
+    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
+        len(vertices_arr), edges, arc_transitions, transition_rates
+    )
+
+    probs, density, markings, success = _run_sgn_task_validated(
+        vertices_arr, edges_arr, arc_transitions_arr, rates_arr, max_token=max_token
+    )
 
     if not success:
         return {}, False
 
     return (
-        _create_spn_result_dict(
+        _create_spn_result_dict_validated(
             petri_net_matrix,
-            vertices,
-            edges,
-            arc_transitions,
-            transition_rates,
+            vertices_arr,
+            edges_arr,
+            arc_transitions_arr,
+            np.asarray(transition_rates),
             probs,
             density,
             markings,

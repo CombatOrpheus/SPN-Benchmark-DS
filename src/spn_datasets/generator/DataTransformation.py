@@ -9,6 +9,7 @@ from joblib import Parallel, delayed
 from spn_datasets.generator import SPN
 
 DEFAULT_MIN_PARALLEL_CANDIDATES = 200
+_DEFAULT_COMPUTE_QUAL = SPN.compute_qualitative_properties
 
 
 def _is_worker_process() -> bool:
@@ -105,8 +106,12 @@ def _generate_rate_variations(base_variation, num_variations):
     if num_trans == 0:
         return []
 
+    vertices_raw = np.asarray(base_variation["arr_vlist"])
+    if vertices_raw.size == 0:
+        return []
+
     prepared = SPN.prepare_stochastic_net(
-        base_variation["arr_vlist"],
+        vertices_raw,
         base_variation["arr_edge"],
         base_variation["arr_tranidx"],
         num_transitions=num_trans,
@@ -263,24 +268,33 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
 
     num_transitions = (petri_net_matrix.shape[1] - 1) // 2
 
-    vertices_int32 = np.asarray(vertices, dtype=np.int32)
-    edges_int32 = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
-    arc_transitions_int32 = (
-        np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
-    )
-    qual_props = SPN.compute_qualitative_properties(vertices_int32, edges_int32)
-
     if max_attempts is None:
         max_attempts = num_lambda_variations * 10
     if max_attempts <= 0:
         return []
 
     prepared = SPN.prepare_stochastic_net(
-        vertices_int32,
-        edges_int32,
-        arc_transitions_int32,
+        vertices,
+        edges,
+        arc_transitions,
         num_transitions=num_transitions,
     )
+
+    if isinstance(prepared, SPN.PreparedSPN):
+        vertices_int32 = prepared._vertices
+        edges_int32 = prepared._edges
+        arc_transitions_int32 = prepared._arc_transitions
+    else:
+        vertices_int32 = np.asarray(vertices, dtype=np.int32)
+        edges_int32 = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
+        arc_transitions_int32 = (
+            np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
+        )
+
+    if isinstance(prepared, SPN.PreparedSPN) and SPN.compute_qualitative_properties is _DEFAULT_COMPUTE_QUAL:
+        qual_props = SPN._compute_qualitative_properties_validated(vertices_int32, edges_int32)
+    else:
+        qual_props = SPN.compute_qualitative_properties(vertices_int32, edges_int32)
 
     lambda_variations = []
     attempts = 0

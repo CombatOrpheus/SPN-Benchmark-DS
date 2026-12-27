@@ -481,3 +481,26 @@ def test_generate_reachability_graph_stops_on_negative_next_marking():
     assert len(v) == 1
     assert len(e) == 0
     assert len(t) == 0
+
+
+def test_generate_reachability_graph_rejects_negative_initial_marking_without_np_any(simple_petri_net):
+    """Negative initial markings raise ValueError via zero-allocation Numba check without calling np.any."""
+    from unittest.mock import patch
+    from spn_datasets.generator import ArrivableGraph
+
+    pre = np.array([[1], [0]], dtype=np.int32)
+    post = np.array([[0], [1]], dtype=np.int32)
+    # Place 0 exceeds place_upper_limit while place 1 is negative to ensure no early break skips the negative check
+    bad_initial = np.array([[20], [-1]], dtype=np.int32)
+    bad_net = np.hstack([pre, post, bad_initial])
+
+    with patch.object(ArrivableGraph.np, "any", side_effect=AssertionError("np.any must not be called")):
+        # Valid net succeeds without calling np.any
+        v, e, t, n_trans, is_bounded = generate_reachability_graph(simple_petri_net)
+        assert is_bounded is True
+        assert n_trans == 1
+        assert len(v) == 2
+
+        # Negative initial marking raises ValueError without calling np.any
+        with pytest.raises(ValueError, match="initial marking"):
+            generate_reachability_graph(bad_net, place_upper_limit=5)

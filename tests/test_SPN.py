@@ -1267,6 +1267,95 @@ class TestSPNInputValidation:
         with pytest.raises(ValueError, match="edges"):
             compute_qualitative_properties(vertices, bad_edges)
 
+    @pytest.mark.parametrize("num_places,total_tokens", [(3, 2), (5, 6)])
+    def test_filter_spn_skips_redundant_state_equation_validation(self, num_places, total_tokens):
+        """filter_spn passes freshly built reachability graphs directly to trusted helpers without re-validating."""
+        from unittest.mock import patch
+        from spn_datasets.generator import SPN
+
+        num_transitions = num_places
+        petri_net = np.zeros((num_places, 2 * num_transitions + 1), dtype=np.int32)
+        for i in range(num_places):
+            petri_net[i, i] = 1
+            petri_net[(i + 1) % num_places, num_transitions + i] = 1
+        petri_net[0, -1] = total_tokens
+
+        with patch.object(
+            SPN, "_validate_state_equation_inputs", wraps=SPN._validate_state_equation_inputs
+        ) as spy_validate:
+            np.random.seed(11)
+            res, ok = SPN.filter_spn(
+                petri_net, place_upper_bound=total_tokens, marks_lower_limit=2, marks_upper_limit=500
+            )
+
+        assert ok is True
+        assert spy_validate.call_count == 0
+        if num_places == 5:
+            assert len(res["arr_vlist"]) > SPN._DENSE_STATE_LIMIT
+
+        res_info, ok_info = SPN.get_spn_info(
+            petri_net, res["arr_vlist"], res["arr_edge"], res["arr_tranidx"], res["spn_labda"]
+        )
+        assert ok_info is True
+        assert np.allclose(res["spn_steadypro"], res_info["spn_steadypro"], atol=1e-15, rtol=0.0)
+        assert np.allclose(res["spn_allmus"], res_info["spn_allmus"], atol=1e-15, rtol=0.0)
+        assert np.allclose(res["spn_markdens"], res_info["spn_markdens"], atol=1e-15, rtol=0.0)
+
+    @pytest.mark.parametrize("num_places,total_tokens", [(3, 2), (5, 6)])
+    def test_get_spn_info_validates_inputs_once(self, num_places, total_tokens):
+        """get_spn_info validates its input graph arrays once at entry across dense and sparse solves."""
+        from unittest.mock import patch
+        from spn_datasets.generator import SPN
+
+        num_transitions = num_places
+        petri_net = np.zeros((num_places, 2 * num_transitions + 1), dtype=np.int32)
+        for i in range(num_places):
+            petri_net[i, i] = 1
+            petri_net[(i + 1) % num_places, num_transitions + i] = 1
+        petri_net[0, -1] = total_tokens
+
+        np.random.seed(12)
+        res, ok = SPN.filter_spn(petri_net, place_upper_bound=total_tokens, marks_lower_limit=2, marks_upper_limit=500)
+        assert ok is True
+
+        with patch.object(
+            SPN, "_validate_state_equation_inputs", wraps=SPN._validate_state_equation_inputs
+        ) as spy_validate:
+            res_info, ok_info = SPN.get_spn_info(
+                petri_net, res["arr_vlist"], res["arr_edge"], res["arr_tranidx"], res["spn_labda"]
+            )
+
+        assert ok_info is True
+        assert spy_validate.call_count == 1
+        assert np.allclose(res_info["spn_steadypro"], res["spn_steadypro"], atol=1e-15, rtol=0.0)
+
+        # Invalid edges passed to get_spn_info must still raise ValueError
+        bad_edges = res["arr_edge"].copy()
+        bad_edges[0, 1] = len(res["arr_vlist"]) + 10
+        with pytest.raises(ValueError, match="edges"):
+            SPN.get_spn_info(petri_net, res["arr_vlist"], bad_edges, res["arr_tranidx"], res["spn_labda"])
+
+    def test_run_sgn_task_sparse_validates_once(self):
+        """Direct sparse _run_sgn_task calls validate inputs once rather than twice."""
+        from unittest.mock import patch
+        from spn_datasets.generator import SPN
+
+        n = 150
+        vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+        idx = np.arange(n, dtype=np.int32)
+        edges = np.vstack((np.column_stack((idx, (idx + 1) % n)), np.column_stack(((idx + 1) % n, idx))))
+        arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+        rates = np.array([2.0, 1.0], dtype=np.float64)
+
+        with patch.object(
+            SPN, "_validate_state_equation_inputs", wraps=SPN._validate_state_equation_inputs
+        ) as spy_validate:
+            probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+        assert success is True
+        assert probs is not None and density is not None and avg is not None
+        assert spy_validate.call_count == 1
+
 
 def _build_ring_reachability_graph(num_places: int, total_tokens: int):
     """Builds a connected, bounded ring SPN reachability graph for dense/sparse sweep tests."""
