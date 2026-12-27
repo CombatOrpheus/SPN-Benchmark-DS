@@ -16,7 +16,13 @@ def generate_random_petri_net(num_places, num_transitions):
 
     Returns:
         np.ndarray: The generated Petri net matrix.
+
+    Raises:
+        ValueError: If ``num_places <= 0`` or ``num_transitions <= 0``.
     """
+    if num_places <= 0 or num_transitions <= 0:
+        raise ValueError("num_places and num_transitions must be at least 1.")
+
     # ⚡ Bolt Optimization: This function runs thousands of times during data generation.
     # The original implementation used high-level Python lists, random.choice, and random.shuffle
     # which created immense overhead. By replacing these with Numba-compiled numpy arrays,

@@ -131,6 +131,40 @@ class TestDatasetGenerator(unittest.TestCase):
         with self.assertRaises(ValueError):
             gen.generate_single_spn()
 
+    def test_generate_single_spn_invalid_dimensions(self):
+        """Non-positive or inverted dimension bounds must raise ValueError before sampling or calling Numba."""
+        import SPNGenerate
+
+        invalid_bounds = [
+            (0, 0, 2, 2),
+            (0, 2, 2, 2),
+            (2, 2, 0, 0),
+            (2, 2, 0, 2),
+            (0, 0, 0, 0),
+            (-1, 2, 2, 2),
+            (-2, -1, 2, 2),
+            (2, 2, -1, 2),
+            (2, 2, -2, -1),
+            (5, 3, 2, 4),
+            (2, 4, 5, 3),
+        ]
+
+        for method in ("random", "p_invariant", "modular_refinement"):
+            for min_p, max_p, min_t, max_t in invalid_bounds:
+                cfg = dict(self.config)
+                cfg["generation_method"] = method
+                cfg["minimum_number_of_places"] = min_p
+                cfg["maximum_number_of_places"] = max_p
+                cfg["minimum_number_of_transitions"] = min_t
+                cfg["maximum_number_of_transitions"] = max_t
+
+                with self.subTest(method=method, bounds=(min_p, max_p, min_t, max_t)):
+                    gen = DatasetGenerator(cfg)
+                    with self.assertRaises(ValueError):
+                        gen.generate_single_spn()
+                    with self.assertRaises(ValueError):
+                        SPNGenerate.generate_single_spn(cfg)
+
     def test_generate_dataset_p_invariant_zero_unbounded_rejections(self):
         """Test that DatasetGenerator with p_invariant produces 0 unbounded rejections in ArrivableGraph."""
         from spn_datasets.generator import ArrivableGraph as ArrGra

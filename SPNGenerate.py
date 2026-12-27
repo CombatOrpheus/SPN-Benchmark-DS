@@ -10,7 +10,7 @@ import h5py
 from tqdm import tqdm
 import numpy as np
 
-from spn_datasets.generator.dataset_generator import DatasetGenerator
+from spn_datasets.generator.dataset_generator import DatasetGenerator, validate_dimension_bounds
 from spn_datasets.utils import DataUtil as DU
 from spn_datasets.utils import FileWriter as FW
 from spn_datasets.utils import generate_statistics as gen_stats
@@ -34,6 +34,8 @@ def generate_single_spn(config):
             f"Unknown generation_method '{generation_method}'. "
             "Expected 'random', 'p_invariant', or 'modular_refinement'."
         )
+
+    validate_dimension_bounds(config)
 
     max_attempts = 100
     for _ in range(max_attempts):
