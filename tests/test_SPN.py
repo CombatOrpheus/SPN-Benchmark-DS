@@ -1074,3 +1074,118 @@ def test_run_sgn_task_sparse_high_density_uses_dense_fallback():
     assert success is True
     assert probs is not None
     assert np.allclose(probs, np.full(n, 1.0 / n), atol=1e-6)
+
+
+class TestSPNInputValidation:
+    """Tests that invalid graph indices, token counts, and shapes raise ValueError instead of corrupting memory."""
+
+    def test_compute_state_equation_rejects_empty_vertices(self):
+        with pytest.raises(ValueError, match="vertices"):
+            compute_state_equation(
+                np.empty((0, 2), dtype=np.int32),
+                np.empty((0, 2), dtype=np.int32),
+                np.empty((0,), dtype=np.int32),
+                np.array([1.0], dtype=np.float64),
+            )
+
+    @pytest.mark.parametrize(
+        "bad_edges",
+        [
+            np.array([[0, 2]], dtype=np.int32),
+            np.array([[0, 10_000_000]], dtype=np.int32),
+            np.array([[-1, 0]], dtype=np.int32),
+            np.array([[0, -1]], dtype=np.int32),
+            np.array([[0, 2**32]], dtype=np.int64),
+        ],
+    )
+    def test_compute_state_equation_rejects_out_of_range_edges(self, bad_edges):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        arc_transitions = np.array([0], dtype=np.int32)
+        lambda_values = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="edges"):
+            compute_state_equation(vertices, bad_edges, arc_transitions, lambda_values)
+
+    def test_compute_state_equation_rejects_mismatched_arc_transitions_length(self):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+        arc_transitions = np.array([0], dtype=np.int32)
+        lambda_values = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+
+    @pytest.mark.parametrize(
+        "bad_arc_transitions, lambda_values",
+        [
+            (np.array([-1], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([1], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([10_000_000], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([2**32], dtype=np.int64), np.array([1.0], dtype=np.float64)),
+            (np.array([0], dtype=np.int32), np.array([], dtype=np.float64)),
+        ],
+    )
+    def test_compute_state_equation_rejects_out_of_range_transitions(self, bad_arc_transitions, lambda_values):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        edges = np.array([[0, 1]], dtype=np.int32)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            compute_state_equation(vertices, edges, bad_arc_transitions, lambda_values)
+
+    @pytest.mark.parametrize("n", [2, 140])
+    def test_run_sgn_task_rejects_out_of_range_edges_and_transitions(self, n):
+        from spn_datasets.generator.SPN import _run_sgn_task
+
+        vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+        rates = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="edges"):
+            _run_sgn_task(vertices, np.array([[0, n]], dtype=np.int32), np.array([0], dtype=np.int32), rates)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            _run_sgn_task(vertices, np.array([[0, 1]], dtype=np.int32), np.array([5], dtype=np.int32), rates)
+
+    def test_compute_average_markings_rejects_negative_tokens(self):
+        vertices = np.array([[1, -1], [0, 1]], dtype=np.int32)
+        probs = np.array([0.5, 0.5], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="negative"):
+            compute_average_markings(vertices, probs)
+
+    def test_compute_average_markings_rejects_empty_and_mismatched_shapes(self):
+        with pytest.raises(ValueError, match="vertices"):
+            compute_average_markings(np.empty((0, 2), dtype=np.int32), np.array([], dtype=np.float64))
+
+        with pytest.raises(ValueError, match="steady_state_probs"):
+            compute_average_markings(np.array([[1, 0], [0, 1]], dtype=np.int32), np.array([], dtype=np.float64))
+
+        with pytest.raises(ValueError, match="steady_state_probs"):
+            compute_average_markings(
+                np.array([[1, 0], [0, 1]], dtype=np.int32),
+                np.array([1.0], dtype=np.float64),
+            )
+
+    def test_compute_average_markings_rejects_excessive_max_token(self):
+        from spn_datasets.generator.SPN import _MAX_TOKEN_LIMIT
+
+        vertices = np.array([[0, _MAX_TOKEN_LIMIT + 1]], dtype=np.int32)
+        probs = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="max token"):
+            compute_average_markings(vertices, probs)
+
+    @pytest.mark.parametrize(
+        "bad_edges",
+        [
+            np.array([[0, 2]], dtype=np.int32),
+            np.array([[0, 10_000_000]], dtype=np.int32),
+            np.array([[-1, 1]], dtype=np.int32),
+            np.array([[1, -1]], dtype=np.int32),
+            np.array([[0, 2**32]], dtype=np.int64),
+        ],
+    )
+    def test_compute_qualitative_properties_rejects_out_of_range_edges(self, bad_edges):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+
+        with pytest.raises(ValueError, match="edges"):
+            compute_qualitative_properties(vertices, bad_edges)

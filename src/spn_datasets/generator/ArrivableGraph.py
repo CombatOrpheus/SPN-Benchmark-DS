@@ -119,7 +119,7 @@ def _get_scratchpad(max_markings, num_places, num_transitions):
     )
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def fnv1a_hash(data):
     """FNV-1a hash function for a numpy array."""
     h = np.uint64(14695981039346656037)
@@ -129,7 +129,7 @@ def fnv1a_hash(data):
     return h
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def get_enabled_transitions(
     pre_condition_matrix, change_matrix, current_marking_vector, enabled_transitions, new_markings
 ):
@@ -178,7 +178,7 @@ def get_enabled_transitions(
     return enabled_count
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _lookup_or_insert(
     table_keys,
     table_values,
@@ -218,7 +218,7 @@ def _lookup_or_insert(
         slot = (slot + one) & table_mask
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _extract_sparse_transitions(
     pre_matrix,
     post_matrix,
@@ -254,7 +254,7 @@ def _extract_sparse_transitions(
         change_indptr[t + 1] = change_nnz
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _bfs_core(
     initial_marking,
     pre_matrix,
@@ -359,7 +359,8 @@ def _bfs_core(
                 c_end = change_indptr[t + 1]
                 for idx in range(c_start, c_end):
                     delta = change_deltas[idx]
-                    if delta > 0 and current_marking[change_places[idx]] + delta > place_upper_limit:
+                    next_val = current_marking[change_places[idx]] + delta
+                    if (delta > 0 and next_val > place_upper_limit) or next_val < 0:
                         exceeds_limit = True
                         break
                 if exceeds_limit:
@@ -375,7 +376,7 @@ def _bfs_core(
                     for idx in range(c_start, c_end):
                         candidate_marking[change_places[idx]] += change_deltas[idx]
                     for p in range(num_places):
-                        if candidate_marking[p] > place_upper_limit:
+                        if candidate_marking[p] > place_upper_limit or candidate_marking[p] < 0:
                             exceeds_limit = True
                             break
                     if exceeds_limit:
@@ -485,11 +486,28 @@ def generate_reachability_graph(
             - int: Number of transitions in the Petri net.
             - bool: Boolean indicating if the net is bounded.
     """
+    if isinstance(max_markings_to_explore, bool) or max_markings_to_explore < 1:
+        raise ValueError("max_markings_to_explore must be at least 1")
+    if isinstance(place_upper_limit, bool) or place_upper_limit < 0:
+        raise ValueError("place_upper_limit must be non-negative")
+
     incidence_matrix = np.asarray(incidence_matrix_with_initial)
+    if (
+        incidence_matrix.ndim != 2
+        or incidence_matrix.shape[0] == 0
+        or incidence_matrix.shape[1] < 1
+        or incidence_matrix.shape[1] % 2 != 1
+    ):
+        raise ValueError(
+            "incidence_matrix_with_initial must be a non-empty 2D array with 2*num_transitions + 1 columns"
+        )
+
     num_transitions = incidence_matrix.shape[1] // 2
     pre_matrix = incidence_matrix[:, :num_transitions]
     post_matrix = incidence_matrix[:, num_transitions:-1]
     initial_marking = np.asarray(incidence_matrix[:, -1], dtype=np.int64)
+    if np.any(initial_marking < 0):
+        raise ValueError("initial marking must not contain negative token counts")
 
     num_places = initial_marking.shape[0]
     (
