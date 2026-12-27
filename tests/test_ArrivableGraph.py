@@ -441,3 +441,43 @@ def test_bfs_core_place_upper_limit_check_no_int32_wraparound():
     assert v[0, 0] == int32_max - 1
     assert e.shape == (0, 2)
     assert t.shape == (0,)
+
+
+@pytest.mark.parametrize("bad_max_markings", [0, -1, -100, False])
+def test_generate_reachability_graph_rejects_non_positive_max_markings(simple_petri_net, bad_max_markings):
+    """max_markings_to_explore <= 0 must raise ValueError before indexing scratchpads."""
+    with pytest.raises(ValueError, match="max_markings_to_explore"):
+        generate_reachability_graph(simple_petri_net, max_markings_to_explore=bad_max_markings)
+
+
+@pytest.mark.parametrize("bad_place_limit", [-1, -10, False])
+def test_generate_reachability_graph_rejects_negative_place_upper_limit(simple_petri_net, bad_place_limit):
+    """Negative place_upper_limit must raise ValueError."""
+    with pytest.raises(ValueError, match="place_upper_limit"):
+        generate_reachability_graph(simple_petri_net, place_upper_limit=bad_place_limit)
+
+
+def test_generate_reachability_graph_rejects_negative_initial_marking():
+    """Negative token counts in initial marking must raise ValueError."""
+    pre = np.array([[1], [0]], dtype=np.int64)
+    post = np.array([[0], [1]], dtype=np.int64)
+    initial_marking = np.array([[-1], [0]], dtype=np.int64)
+    net = np.hstack([pre, post, initial_marking])
+
+    with pytest.raises(ValueError, match="initial marking"):
+        generate_reachability_graph(net)
+
+
+def test_generate_reachability_graph_stops_on_negative_next_marking():
+    """A malformed transition with negative post weight must not propagate negative markings."""
+    pre = np.array([[0], [0]], dtype=np.int64)
+    post = np.array([[-1], [1]], dtype=np.int64)
+    initial_marking = np.array([[0], [0]], dtype=np.int64)
+    net = np.hstack([pre, post, initial_marking])
+
+    v, e, t, _, is_bounded = generate_reachability_graph(net, place_upper_limit=5, max_markings_to_explore=10)
+    assert is_bounded is False
+    assert np.all(v >= 0)
+    assert len(v) == 1
+    assert len(e) == 0
+    assert len(t) == 0

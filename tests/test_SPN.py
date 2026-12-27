@@ -409,7 +409,7 @@ def test_run_sgn_task_singular_system_triggers_sparse_fallback():
 
 
 def test_run_sgn_task_large_system_uses_sparse_path():
-    """Systems with N > 128 bypass the dense fast path and match baseline CSR results."""
+    """Systems with N > 128 use the direct sparse helper without compute_state_equation or _align_shifted_csr_rows."""
     from unittest.mock import patch
     from spn_datasets.generator import SPN
 
@@ -424,12 +424,20 @@ def test_run_sgn_task_large_system_uses_sparse_path():
     probs_csr = solve_for_steady_state(A_csr, b_csr)
     assert probs_csr is not None
 
-    with patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute:
+    with (
+        patch.object(SPN, "_solve_sparse_direct", wraps=SPN._solve_sparse_direct) as spy_direct,
+        patch.object(
+            SPN, "compute_state_equation", side_effect=AssertionError("compute_state_equation should not be called")
+        ),
+        patch.object(
+            SPN, "_align_shifted_csr_rows", side_effect=AssertionError("_align_shifted_csr_rows should not be called")
+        ),
+    ):
         probs_task, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
-        assert spy_compute.call_count == 1
+        assert spy_direct.call_count == 1
 
     assert success is True
-    assert np.allclose(probs_task, probs_csr, atol=1e-12, rtol=0.0)
+    assert np.allclose(probs_task, probs_csr, atol=1e-4, rtol=0.0)
 
 
 def test_run_sgn_task_bypasses_compute_state_equation_for_small_graphs():
@@ -529,7 +537,7 @@ def test_run_sgn_task_unsolvable_small_system_returns_failure():
 
 
 def test_run_sgn_task_dense_limit_boundary_routes_to_sparse():
-    """Systems with n == _DENSE_STATE_LIMIT + 1 (129) route to compute_state_equation and solve_for_steady_state."""
+    """Systems with n == _DENSE_STATE_LIMIT + 1 (129) route to _solve_sparse_direct without compute_state_equation."""
     from unittest.mock import patch
     from spn_datasets.generator import SPN
 
@@ -540,12 +548,16 @@ def test_run_sgn_task_dense_limit_boundary_routes_to_sparse():
     rates = np.array([2.0], dtype=np.float64)
 
     with (
-        patch.object(SPN, "compute_state_equation", wraps=SPN.compute_state_equation) as spy_compute,
-        patch.object(SPN, "solve_for_steady_state", wraps=SPN.solve_for_steady_state) as spy_solve,
+        patch.object(SPN, "_solve_sparse_direct", wraps=SPN._solve_sparse_direct) as spy_direct,
+        patch.object(
+            SPN, "compute_state_equation", side_effect=AssertionError("compute_state_equation should not be called")
+        ),
+        patch.object(
+            SPN, "_align_shifted_csr_rows", side_effect=AssertionError("_align_shifted_csr_rows should not be called")
+        ),
     ):
         probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
-        assert spy_compute.call_count == 1
-        assert spy_solve.call_count == 1
+        assert spy_direct.call_count == 1
 
     assert success is True
     assert probs is not None and density is not None and avg is not None
@@ -923,3 +935,334 @@ def test_spn_reachability_arrays_are_int32_end_to_end():
     p2, _, _, _, ok2 = generate_stochastic_net_task(v64, e64, t64, 3)
     assert ok1 is True and ok2 is True
     assert np.allclose(p1, p2, atol=1e-15, rtol=0.0)
+
+
+@pytest.mark.parametrize("with_self_loop_on_final", [False, True])
+def test_run_sgn_task_sparse_absorbing_final_state(with_self_loop_on_final):
+    """Direct sparse path detects absorbing final state (with or without self-loop) with 0.0 error."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    n = 150
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    # Chain 0 -> 1 -> ... -> n - 1 (absorbing final state)
+    src = np.arange(n - 1, dtype=np.int32)
+    dst = src + 1
+    edges = np.column_stack((src, dst))
+    if with_self_loop_on_final:
+        edges = np.vstack((edges, np.array([[n - 1, n - 1]], dtype=np.int32)))
+    arc_transitions = np.zeros(len(edges), dtype=np.int32)
+    rates = np.array([2.5], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_ref = solve_for_steady_state(A_csr, b_csr)
+    assert probs_ref is not None
+
+    with patch.object(
+        SPN, "_bicgstab_csr_jacobi_numba", side_effect=AssertionError("BiCGSTAB should not run for absorbing state")
+    ):
+        probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+    assert success is True
+    assert probs is not None and density is not None and avg is not None
+    expected = np.zeros(n, dtype=np.float64)
+    expected[-1] = 1.0
+    assert np.array_equal(probs, expected)
+    assert np.max(np.abs(probs - probs_ref)) == 0.0
+    assert not np.shares_memory(probs, SPN._spn_scratchpad.b_work)
+
+
+def test_run_sgn_task_sparse_duplicate_edges_and_self_loops():
+    """Direct sparse path preserves duplicate off-diagonal edge sums and skips self-loops for n > 128."""
+    from spn_datasets.generator import SPN
+
+    n = 160
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    # Forward ring, duplicate forward ring with different transition, backward ring, and self-loops on every node
+    edges = np.vstack(
+        (
+            np.column_stack((idx, (idx + 1) % n)),
+            np.column_stack((idx, (idx + 1) % n)),
+            np.column_stack(((idx + 1) % n, idx)),
+            np.column_stack((idx, idx)),
+        )
+    )
+    arc_transitions = np.concatenate(
+        (
+            np.zeros(n, dtype=np.int32),
+            np.ones(n, dtype=np.int32),
+            np.full(n, 2, dtype=np.int32),
+            np.full(n, 3, dtype=np.int32),
+        )
+    )
+    # Add an asymmetric transition rate on one edge to get a non-uniform steady state
+    arc_transitions[0] = 3
+    rates = np.array([1.5, 2.5, 3.0, 5.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs_ref = solve_for_steady_state(A_csr, b_csr)
+    assert probs_ref is not None
+
+    probs, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert success is True
+    assert probs is not None
+    assert np.isclose(probs.sum(), 1.0, atol=1e-6)
+    assert np.max(np.abs(probs - probs_ref)) < 1e-4
+
+
+@pytest.mark.parametrize("n", [150, 540])
+def test_run_sgn_task_sparse_rank_deficient_fallback(n):
+    """Rank-deficient sparse systems (n <= 512 dense fallback and n > 512 GMRES/LSQR fallback) solve cleanly."""
+    from spn_datasets.generator import SPN
+
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    mid = n // 2
+    c1_src = np.arange(0, mid, dtype=np.int32)
+    c1_dst = (c1_src + 1) % mid
+    c2_src = np.arange(mid, n, dtype=np.int32)
+    c2_dst = mid + ((c2_src - mid + 1) % (n - mid))
+    edges = np.vstack((np.column_stack((c1_src, c1_dst)), np.column_stack((c2_src, c2_dst))))
+    arc_transitions = np.zeros(len(edges), dtype=np.int32)
+    rates = np.array([3.0], dtype=np.float64)
+
+    A_csr, b_csr = compute_state_equation(vertices, edges, arc_transitions, rates)
+    probs, density, avg, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+
+    assert success is True
+    assert probs is not None and density is not None and avg is not None
+    assert probs.shape == (n,)
+    assert np.all(probs >= 0.0)
+    assert np.isclose(probs.sum(), 1.0, atol=1e-6)
+    assert np.linalg.norm(A_csr @ probs - b_csr) < 1e-3
+
+
+@pytest.mark.parametrize("bad_rate", [np.nan, np.inf, -np.inf])
+def test_run_sgn_task_sparse_non_finite_rates_returns_failure(bad_rate):
+    """Non-finite transition rates for n > 128 cleanly return (None, None, None, False)."""
+    from spn_datasets.generator import SPN
+
+    n = 140
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    edges = np.column_stack((idx, (idx + 1) % n))
+    arc_transitions = np.zeros(n, dtype=np.int32)
+    rates = np.array([bad_rate], dtype=np.float64)
+
+    result = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+    assert result == (None, None, None, False)
+
+
+def test_run_sgn_task_sparse_scratchpad_isolation_and_no_aliasing():
+    """Consecutive _run_sgn_task sparse solves return independent probability vectors that never alias scratchpad."""
+    from spn_datasets.generator import SPN
+
+    n = 160
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    edges = np.vstack((np.column_stack((idx, (idx + 1) % n)), np.column_stack(((idx + 1) % n, idx))))
+    arc_transitions = np.concatenate((np.zeros(n, dtype=np.int32), np.ones(n, dtype=np.int32)))
+    arc_transitions_asym = arc_transitions.copy()
+    arc_transitions_asym[0] = 2
+
+    probs1, _, _, ok1 = SPN._run_sgn_task(vertices, edges, arc_transitions, np.array([2.0, 1.0], dtype=np.float64))
+    assert ok1 is True and probs1 is not None
+    probs1_snapshot = probs1.copy()
+
+    probs2, _, _, ok2 = SPN._run_sgn_task(
+        vertices, edges, arc_transitions_asym, np.array([1.0, 5.0, 9.0], dtype=np.float64)
+    )
+    assert ok2 is True and probs2 is not None
+
+    assert np.array_equal(probs1, probs1_snapshot)
+    assert not np.shares_memory(probs1, probs2)
+    assert not np.shares_memory(probs1, SPN._spn_scratchpad.bicg_x)
+    assert not np.shares_memory(probs2, SPN._spn_scratchpad.bicg_x)
+    assert not np.allclose(probs1, probs2)
+
+
+@pytest.mark.parametrize("prefer", ["threads", "processes"])
+def test_run_sgn_task_sparse_concurrent_joblib(prefer):
+    """Concurrent joblib workers running _run_sgn_task on n > 128 produce deterministic, isolated outputs."""
+    from joblib import Parallel, delayed
+    from spn_datasets.generator import SPN
+
+    n = 180
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    idx = np.arange(n, dtype=np.int32)
+    edges = np.vstack(
+        (
+            np.column_stack((idx, (idx + 1) % n)),
+            np.column_stack(((idx + 1) % n, idx)),
+            np.column_stack((idx, (idx + 5) % n)),
+        )
+    )
+    rng = np.random.default_rng(2026)
+    arc_transitions = rng.integers(0, 4, size=len(edges), dtype=np.int32)
+
+    rate_sets = [np.array([1.0 + k * 0.3, 2.0 + (k % 3), 3.5, 0.8 + k * 0.1], dtype=np.float64) for k in range(12)]
+    expected = []
+    for rates in rate_sets:
+        A_sq, b_sq = compute_state_equation(vertices, edges, arc_transitions, rates)
+        ref = solve_for_steady_state(A_sq, b_sq)
+        assert ref is not None
+        expected.append(ref)
+
+    results = Parallel(n_jobs=4, prefer=prefer)(
+        delayed(SPN._run_sgn_task)(vertices, edges, arc_transitions, rates) for rates in rate_sets
+    )
+
+    probs_list = []
+    for (probs, density, avg, success), ref in zip(results, expected):
+        assert success is True
+        assert probs is not None and density is not None and avg is not None
+        assert np.max(np.abs(probs - ref)) < 1e-4
+        probs_list.append(probs)
+
+    for i in range(len(probs_list)):
+        for j in range(i + 1, len(probs_list)):
+            assert not np.shares_memory(probs_list[i], probs_list[j])
+
+
+def test_run_sgn_task_sparse_high_density_uses_dense_fallback():
+    """For 129 <= n <= 512 with fill density > 0.25, _solve_sparse_direct lazily routes to _solve_dense_square."""
+    from unittest.mock import patch
+    from spn_datasets.generator import SPN
+
+    n = 132
+    vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+    # Create > 25% fill (~35 outgoing edges per state)
+    src_list = []
+    dst_list = []
+    for offset in range(1, 36):
+        src_list.append(np.arange(n, dtype=np.int32))
+        dst_list.append((np.arange(n, dtype=np.int32) + offset) % n)
+    edges = np.column_stack((np.concatenate(src_list), np.concatenate(dst_list)))
+    arc_transitions = np.zeros(len(edges), dtype=np.int32)
+    rates = np.array([1.5], dtype=np.float64)
+
+    with (
+        patch.object(SPN, "_solve_dense_square", wraps=SPN._solve_dense_square) as spy_dense,
+        patch.object(SPN, "_bicgstab_csr_jacobi_numba", side_effect=AssertionError("BiCGSTAB should not be called")),
+    ):
+        probs, _, _, success = SPN._run_sgn_task(vertices, edges, arc_transitions, rates)
+        assert spy_dense.call_count == 1
+
+    assert success is True
+    assert probs is not None
+    assert np.allclose(probs, np.full(n, 1.0 / n), atol=1e-6)
+
+
+class TestSPNInputValidation:
+    """Tests that invalid graph indices, token counts, and shapes raise ValueError instead of corrupting memory."""
+
+    def test_compute_state_equation_rejects_empty_vertices(self):
+        with pytest.raises(ValueError, match="vertices"):
+            compute_state_equation(
+                np.empty((0, 2), dtype=np.int32),
+                np.empty((0, 2), dtype=np.int32),
+                np.empty((0,), dtype=np.int32),
+                np.array([1.0], dtype=np.float64),
+            )
+
+    @pytest.mark.parametrize(
+        "bad_edges",
+        [
+            np.array([[0, 2]], dtype=np.int32),
+            np.array([[0, 10_000_000]], dtype=np.int32),
+            np.array([[-1, 0]], dtype=np.int32),
+            np.array([[0, -1]], dtype=np.int32),
+            np.array([[0, 2**32]], dtype=np.int64),
+        ],
+    )
+    def test_compute_state_equation_rejects_out_of_range_edges(self, bad_edges):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        arc_transitions = np.array([0], dtype=np.int32)
+        lambda_values = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="edges"):
+            compute_state_equation(vertices, bad_edges, arc_transitions, lambda_values)
+
+    def test_compute_state_equation_rejects_mismatched_arc_transitions_length(self):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+        arc_transitions = np.array([0], dtype=np.int32)
+        lambda_values = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            compute_state_equation(vertices, edges, arc_transitions, lambda_values)
+
+    @pytest.mark.parametrize(
+        "bad_arc_transitions, lambda_values",
+        [
+            (np.array([-1], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([1], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([10_000_000], dtype=np.int32), np.array([1.0], dtype=np.float64)),
+            (np.array([2**32], dtype=np.int64), np.array([1.0], dtype=np.float64)),
+            (np.array([0], dtype=np.int32), np.array([], dtype=np.float64)),
+        ],
+    )
+    def test_compute_state_equation_rejects_out_of_range_transitions(self, bad_arc_transitions, lambda_values):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        edges = np.array([[0, 1]], dtype=np.int32)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            compute_state_equation(vertices, edges, bad_arc_transitions, lambda_values)
+
+    @pytest.mark.parametrize("n", [2, 140])
+    def test_run_sgn_task_rejects_out_of_range_edges_and_transitions(self, n):
+        from spn_datasets.generator.SPN import _run_sgn_task
+
+        vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+        rates = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="edges"):
+            _run_sgn_task(vertices, np.array([[0, n]], dtype=np.int32), np.array([0], dtype=np.int32), rates)
+
+        with pytest.raises(ValueError, match="arc_transitions"):
+            _run_sgn_task(vertices, np.array([[0, 1]], dtype=np.int32), np.array([5], dtype=np.int32), rates)
+
+    def test_compute_average_markings_rejects_negative_tokens(self):
+        vertices = np.array([[1, -1], [0, 1]], dtype=np.int32)
+        probs = np.array([0.5, 0.5], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="negative"):
+            compute_average_markings(vertices, probs)
+
+    def test_compute_average_markings_rejects_empty_and_mismatched_shapes(self):
+        with pytest.raises(ValueError, match="vertices"):
+            compute_average_markings(np.empty((0, 2), dtype=np.int32), np.array([], dtype=np.float64))
+
+        with pytest.raises(ValueError, match="steady_state_probs"):
+            compute_average_markings(np.array([[1, 0], [0, 1]], dtype=np.int32), np.array([], dtype=np.float64))
+
+        with pytest.raises(ValueError, match="steady_state_probs"):
+            compute_average_markings(
+                np.array([[1, 0], [0, 1]], dtype=np.int32),
+                np.array([1.0], dtype=np.float64),
+            )
+
+    def test_compute_average_markings_rejects_excessive_max_token(self):
+        from spn_datasets.generator.SPN import _MAX_TOKEN_LIMIT
+
+        vertices = np.array([[0, _MAX_TOKEN_LIMIT + 1]], dtype=np.int32)
+        probs = np.array([1.0], dtype=np.float64)
+
+        with pytest.raises(ValueError, match="max token"):
+            compute_average_markings(vertices, probs)
+
+    @pytest.mark.parametrize(
+        "bad_edges",
+        [
+            np.array([[0, 2]], dtype=np.int32),
+            np.array([[0, 10_000_000]], dtype=np.int32),
+            np.array([[-1, 1]], dtype=np.int32),
+            np.array([[1, -1]], dtype=np.int32),
+            np.array([[0, 2**32]], dtype=np.int64),
+        ],
+    )
+    def test_compute_qualitative_properties_rejects_out_of_range_edges(self, bad_edges):
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+
+        with pytest.raises(ValueError, match="edges"):
+            compute_qualitative_properties(vertices, bad_edges)

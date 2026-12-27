@@ -131,6 +131,40 @@ class TestDatasetGenerator(unittest.TestCase):
         with self.assertRaises(ValueError):
             gen.generate_single_spn()
 
+    def test_generate_single_spn_invalid_dimensions(self):
+        """Non-positive or inverted dimension bounds must raise ValueError before sampling or calling Numba."""
+        import SPNGenerate
+
+        invalid_bounds = [
+            (0, 0, 2, 2),
+            (0, 2, 2, 2),
+            (2, 2, 0, 0),
+            (2, 2, 0, 2),
+            (0, 0, 0, 0),
+            (-1, 2, 2, 2),
+            (-2, -1, 2, 2),
+            (2, 2, -1, 2),
+            (2, 2, -2, -1),
+            (5, 3, 2, 4),
+            (2, 4, 5, 3),
+        ]
+
+        for method in ("random", "p_invariant", "modular_refinement"):
+            for min_p, max_p, min_t, max_t in invalid_bounds:
+                cfg = dict(self.config)
+                cfg["generation_method"] = method
+                cfg["minimum_number_of_places"] = min_p
+                cfg["maximum_number_of_places"] = max_p
+                cfg["minimum_number_of_transitions"] = min_t
+                cfg["maximum_number_of_transitions"] = max_t
+
+                with self.subTest(method=method, bounds=(min_p, max_p, min_t, max_t)):
+                    gen = DatasetGenerator(cfg)
+                    with self.assertRaises(ValueError):
+                        gen.generate_single_spn()
+                    with self.assertRaises(ValueError):
+                        SPNGenerate.generate_single_spn(cfg)
+
     def test_generate_dataset_p_invariant_zero_unbounded_rejections(self):
         """Test that DatasetGenerator with p_invariant produces 0 unbounded rejections in ArrivableGraph."""
         from spn_datasets.generator import ArrivableGraph as ArrGra
@@ -329,24 +363,34 @@ class TestDatasetGenerator(unittest.TestCase):
     def test_generate_dataset_flat_parallelism_and_no_config_mutation(
         self, mock_generate, mock_outer_parallel, mock_filter_spn, mock_inner_parallel
     ):
-        """Outer parallel augmentation passes a shallow copy with number_of_parallel_jobs=1 and never mutates config."""
+        """Outer parallel augmentation reuses one pool, sets worker n_jobs=1, and never mutates config."""
         outer_n_jobs = []
+        pool_calls = []
 
-        def fake_outer_parallel(n_jobs, backend="loky"):
-            outer_n_jobs.append(n_jobs)
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                outer_n_jobs.append(n_jobs)
 
-            def runner(tasks):
-                return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+            def __enter__(self):
+                return self
 
-            return runner
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
 
-        mock_outer_parallel.side_effect = fake_outer_parallel
+            def __call__(self, tasks):
+                task_list = list(tasks)
+                pool_calls.append(len(task_list))
+                return [fn(*args, **kwargs) for fn, args, kwargs in task_list]
+
+        mock_outer_parallel.side_effect = FakeParallel
         base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]])
         mock_generate.side_effect = [{"petri_net": base_net}, {"petri_net": base_net}]
         mock_filter_spn.side_effect = lambda m, *args: ({"petri_net": m}, True)
 
         cfg = dict(self.config)
         cfg["number_of_parallel_jobs"] = 4
+        cfg["min_parallel_samples"] = 1
+        cfg["min_parallel_augment_samples"] = 1
         cfg["enable_add_edge"] = True
         cfg["enable_delete_edge"] = True
         cfg["min_parallel_candidates"] = 1
@@ -355,7 +399,8 @@ class TestDatasetGenerator(unittest.TestCase):
         gen = DatasetGenerator(cfg)
         samples = gen.generate_dataset()
 
-        self.assertEqual(outer_n_jobs, [4, 4])
+        self.assertEqual(outer_n_jobs, [4])
+        self.assertEqual(len(pool_calls), 2)
         mock_inner_parallel.assert_not_called()
         self.assertEqual(cfg["number_of_parallel_jobs"], 4)
         self.assertEqual(gen.config["number_of_parallel_jobs"], 4)
@@ -365,6 +410,8 @@ class TestDatasetGenerator(unittest.TestCase):
     @patch("spn_datasets.generator.dataset_generator.DatasetGenerator.generate_single_spn")
     def test_generate_dataset_dispatches_only_petri_net_to_augmentation_workers(self, mock_generate, mock_parallel):
         """generate_dataset strips unused fields before dispatching samples to augmentation workers."""
+        from spn_datasets.generator.dataset_generator import _is_packed_samples, _pack_samples, _unpack_samples
+
         base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]], dtype=np.int64)
         rich_sample = {
             "petri_net": base_net,
@@ -375,27 +422,38 @@ class TestDatasetGenerator(unittest.TestCase):
             "spn_mu": 1.25,
         }
 
-        # Parallel path (n_jobs > 1)
+        # Parallel path (n_jobs > 1, thresholds lowered to exercise parallel path)
         dispatched_parallel = []
 
-        def fake_parallel(n_jobs, backend="loky"):
-            def runner(tasks):
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
                 results = []
                 for fn, args, kwargs in tasks:
-                    if args:
-                        dispatched_parallel.append(args[0])
-                        results.append([{"petri_net": args[0]["petri_net"]}])
+                    if args and _is_packed_samples(args[0]):
+                        self.assert_keys = set(args[0]["keys"])
+                        unpacked_chunk = _unpack_samples(args[0])
+                        dispatched_parallel.extend(unpacked_chunk)
+                        results.append(_pack_samples([{"petri_net": item["petri_net"]} for item in unpacked_chunk]))
                     else:
                         results.append(fn(*args, **kwargs))
                 return results
 
-            return runner
-
-        mock_parallel.side_effect = fake_parallel
+        mock_parallel.side_effect = FakeParallel
         mock_generate.side_effect = [dict(rich_sample), dict(rich_sample)]
 
         cfg_parallel = dict(self.config)
         cfg_parallel["number_of_parallel_jobs"] = 4
+        cfg_parallel["min_parallel_samples"] = 1
+        cfg_parallel["min_parallel_augment_samples"] = 1
         cfg_parallel["enable_transformations"] = True
         gen_parallel = DatasetGenerator(cfg_parallel)
         out_parallel = gen_parallel.generate_dataset()
@@ -426,3 +484,205 @@ class TestDatasetGenerator(unittest.TestCase):
         for payload in dispatched_seq:
             self.assertEqual(set(payload.keys()), {"petri_net"})
             np.testing.assert_array_equal(payload["petri_net"], base_net)
+
+    @patch("spn_datasets.generator.dataset_generator.Parallel")
+    @patch("spn_datasets.generator.dataset_generator.DatasetGenerator.generate_single_spn")
+    def test_generate_dataset_serial_threshold_routing(self, mock_generate, mock_parallel):
+        """Workloads below min_parallel_samples or with effective_n_jobs == 1 stay on the serial path."""
+        base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]], dtype=np.int32)
+        mock_generate.return_value = {"petri_net": base_net}
+
+        # Below default threshold (num_samples=10 < 2500) with n_jobs=4 -> serial, no Parallel call
+        cfg_small = dict(self.config)
+        cfg_small["number_of_samples_to_generate"] = 10
+        cfg_small["number_of_parallel_jobs"] = 4
+        cfg_small["enable_transformations"] = False
+        samples = DatasetGenerator(cfg_small).generate_dataset()
+        self.assertEqual(len(samples), 10)
+        mock_parallel.assert_not_called()
+
+        # effective_n_jobs == 1 even when num_samples >= min_parallel_samples -> serial
+        cfg_eff1 = dict(cfg_small)
+        cfg_eff1["min_parallel_samples"] = 5
+        with patch("spn_datasets.generator.dataset_generator.effective_n_jobs", return_value=1):
+            samples_eff1 = DatasetGenerator(cfg_eff1).generate_dataset()
+        self.assertEqual(len(samples_eff1), 10)
+        mock_parallel.assert_not_called()
+
+        # At or above custom threshold with effective_n_jobs > 1 -> parallel
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
+                return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+
+        mock_parallel.side_effect = FakeParallel
+        samples_par = DatasetGenerator(cfg_eff1).generate_dataset()
+        self.assertEqual(len(samples_par), 10)
+        mock_parallel.assert_called_once()
+
+    @patch("spn_datasets.generator.dataset_generator.Parallel")
+    @patch("spn_datasets.generator.dataset_generator.DatasetGenerator.generate_single_spn")
+    def test_generate_dataset_chunked_batching_and_parallel_batch_size(self, mock_generate, mock_parallel):
+        """parallel_batch_size partitions work into coarse chunks instead of per-sample tasks."""
+        base_net = np.array([[1, 0, 0, 1, 1], [0, 1, 1, 0, 0]], dtype=np.int32)
+        mock_generate.return_value = {"petri_net": base_net}
+        dispatched_batch_sizes = []
+        dispatched_seeds = []
+
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
+                results = []
+                for fn, args, kwargs in tasks:
+                    dispatched_batch_sizes.append(args[0])
+                    dispatched_seeds.append(args[1])
+                    results.append(fn(*args, **kwargs))
+                return results
+
+        mock_parallel.side_effect = FakeParallel
+
+        cfg = dict(self.config)
+        cfg["number_of_samples_to_generate"] = 10
+        cfg["number_of_parallel_jobs"] = 4
+        cfg["min_parallel_samples"] = 1
+        cfg["parallel_batch_size"] = 3
+        cfg["enable_transformations"] = False
+
+        samples = DatasetGenerator(cfg).generate_dataset()
+        self.assertEqual(len(samples), 10)
+        self.assertEqual(dispatched_batch_sizes, [3, 3, 3, 1])
+        self.assertEqual(len(set(dispatched_seeds)), 4)
+
+        # Non-positive parallel_batch_size raises ValueError
+        cfg_bad = dict(cfg)
+        cfg_bad["parallel_batch_size"] = 0
+        with self.assertRaises(ValueError):
+            DatasetGenerator(cfg_bad).generate_dataset()
+
+    def test_pack_and_unpack_samples_roundtrip_equivalence(self):
+        """Packed columnar transfer round-trips all 13 SPN keys with exact shapes, dtypes, values, and HDF5 compatibility."""
+        import pickle
+        import tempfile
+        import h5py
+        from spn_datasets.generator.dataset_generator import _pack_samples, _unpack_samples
+        from spn_datasets.utils import FileWriter as FW
+
+        np.random.seed(123)
+        cfg = {
+            "minimum_number_of_places": 5,
+            "maximum_number_of_places": 10,
+            "minimum_number_of_transitions": 4,
+            "maximum_number_of_transitions": 8,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 4,
+            "marks_upper_limit": 50,
+            "number_of_samples_to_generate": 8,
+            "number_of_parallel_jobs": 1,
+            "generation_method": "modular_refinement",
+            "enable_transformations": False,
+        }
+        original = DatasetGenerator(cfg).generate_dataset()
+        self.assertEqual(len(original), 8)
+
+        # Also test empty edge/tranidx arrays and empty list
+        self.assertEqual(_unpack_samples(_pack_samples([])), [])
+
+        packed = _pack_samples(original)
+        self.assertEqual(packed["count"], len(original))
+        for arr_key in (
+            "petri_net",
+            "arr_vlist",
+            "arr_edge",
+            "arr_tranidx",
+            "spn_labda",
+            "spn_steadypro",
+            "spn_markdens",
+            "spn_allmus",
+        ):
+            self.assertEqual(packed["columns"][arr_key][0], "array")
+        for scalar_key in ("spn_mu", "is_deadlock_free", "is_reversible", "is_safe", "max_tokens"):
+            self.assertEqual(packed["columns"][scalar_key][0], "scalar")
+
+        restored = _unpack_samples(pickle.loads(pickle.dumps(packed, protocol=pickle.HIGHEST_PROTOCOL)))
+        self.assertEqual(len(restored), len(original))
+        for orig, rec in zip(original, restored):
+            self.assertEqual(set(rec.keys()), set(orig.keys()))
+            for key, orig_val in orig.items():
+                rec_val = rec[key]
+                if isinstance(orig_val, np.ndarray):
+                    self.assertIsInstance(rec_val, np.ndarray)
+                    self.assertEqual(rec_val.shape, orig_val.shape)
+                    self.assertEqual(rec_val.dtype, orig_val.dtype)
+                    np.testing.assert_array_equal(rec_val, orig_val)
+                else:
+                    self.assertEqual(type(rec_val), type(orig_val))
+                    self.assertEqual(rec_val, orig_val)
+
+        # Verify downstream FileWriter.write_packed_hdf5 compatibility
+        with tempfile.NamedTemporaryFile(suffix=".h5") as tmp:
+            with h5py.File(tmp.name, "w") as hf:
+                FW.write_packed_hdf5(hf, restored)
+                self.assertIn("petri_net_data", hf)
+                self.assertIn("spn_mu", hf)
+                self.assertEqual(len(hf["spn_mu"]), len(original))
+
+    def test_parallel_workers_generate_non_duplicate_samples(self):
+        """Real loky parallel batches seeded via SeedSequence produce distinct SPNs across worker chunks."""
+        cfg = {
+            "minimum_number_of_places": 6,
+            "maximum_number_of_places": 12,
+            "minimum_number_of_transitions": 5,
+            "maximum_number_of_transitions": 10,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 4,
+            "marks_upper_limit": 50,
+            "number_of_samples_to_generate": 12,
+            "number_of_parallel_jobs": 2,
+            "min_parallel_samples": 1,
+            "parallel_batch_size": 3,
+            "generation_method": "modular_refinement",
+            "enable_transformations": False,
+            "random_seed": 2026,
+        }
+        samples = DatasetGenerator(cfg).generate_dataset()
+        self.assertEqual(len(samples), 12)
+
+        # Verify standard 13-key schema on every sample
+        expected_keys = {
+            "petri_net",
+            "arr_vlist",
+            "arr_edge",
+            "arr_tranidx",
+            "spn_labda",
+            "spn_steadypro",
+            "spn_markdens",
+            "spn_allmus",
+            "spn_mu",
+            "is_deadlock_free",
+            "is_reversible",
+            "is_safe",
+            "max_tokens",
+        }
+        fingerprints = set()
+        for sample in samples:
+            self.assertEqual(set(sample.keys()), expected_keys)
+            fingerprints.add((sample["petri_net"].tobytes(), sample["spn_labda"].tobytes()))
+
+        # All 4 independent chunks must not replay identical sequences
+        self.assertGreaterEqual(len(fingerprints), 10)

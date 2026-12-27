@@ -36,6 +36,39 @@ def test_generate_random_petri_net():
     assert np.sum(petri_matrix[:, -1]) > 0  # Should have an initial marking
 
 
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (0, 2),
+        (2, 0),
+        (0, 0),
+        (-1, 2),
+        (2, -1),
+        (-3, -2),
+    ],
+)
+def test_generate_random_petri_net_invalid_dimensions(num_places, num_transitions):
+    """Non-positive dimensions must raise ValueError instead of indexing zero-length arrays."""
+    with pytest.raises(ValueError, match="num_places and num_transitions must be at least 1"):
+        generate_random_petri_net(num_places, num_transitions)
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (1, 1),
+        (1, 3),
+        (3, 1),
+    ],
+)
+def test_generate_random_petri_net_minimal_dimensions(num_places, num_transitions):
+    """Minimal positive dimensions (including total_remaining == 0 for 1x1) succeed cleanly."""
+    petri_matrix = generate_random_petri_net(num_places, num_transitions)
+    assert petri_matrix.shape == (num_places, 2 * num_transitions + 1)
+    assert petri_matrix.dtype == np.int32
+    assert np.sum(petri_matrix[:, -1]) > 0
+
+
 def test_prune_petri_net():
     """Test the pruning of a Petri net."""
     num_places = 10
@@ -490,3 +523,35 @@ def test_generate_modular_petri_net_large_skewed_no_overflow(num_places, num_tra
     assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
     assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
     assert SPN.is_connected(net)
+
+
+@pytest.mark.parametrize(
+    "num_places,num_transitions",
+    [
+        (15, 60),
+        (20, 80),
+        (30, 100),
+    ],
+)
+def test_generate_modular_petri_net_skewed_transitions_gt_places(num_places, num_transitions):
+    """Regression test: skewed T > P nets must preserve liveness/boundedness without DFS stack overflow."""
+    for _ in range(10):
+        net = generate_modular_petri_net(num_places, num_transitions)
+        assert net.shape == (num_places, 2 * num_transitions + 1)
+        assert net.dtype == np.int32
+
+        pre = net[:, :num_transitions]
+        post = net[:, num_transitions : 2 * num_transitions]
+        m0 = net[:, -1]
+
+        assert np.all(pre >= 0)
+        assert np.all(post >= 0)
+        assert np.all(m0 >= 0)
+        assert np.sum(m0) > 0
+        assert np.all(pre.sum(axis=1) + post.sum(axis=1) > 0)
+        assert np.all(pre.sum(axis=0) + post.sum(axis=0) > 0)
+        assert SPN.is_connected(net)
+
+    # Verify liveness, boundedness, and reversibility via reachability graph (bounded fork-joins avoids state cap)
+    net_checked = generate_modular_petri_net(num_places, num_transitions, max_fork_joins=1)
+    _assert_valid_live_bounded_net(net_checked, num_places, num_transitions)

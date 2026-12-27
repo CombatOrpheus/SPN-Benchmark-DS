@@ -16,6 +16,60 @@ import threading
 
 _spn_scratchpad = threading.local()
 _DENSE_STATE_LIMIT = 128
+_MAX_TOKEN_LIMIT = 1_000_000
+
+
+def _validate_state_equation_inputs(
+    num_vertices: int,
+    edges: np.ndarray,
+    arc_transitions: np.ndarray,
+    lambda_values: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Validates graph indices and transition rates before invoking Numba state-equation kernels."""
+    if num_vertices <= 0:
+        raise ValueError("vertices must be non-empty")
+
+    edges_raw = np.asarray(edges)
+    if edges_raw.size == 0:
+        if edges_raw.ndim not in (1, 2) or (edges_raw.ndim == 2 and edges_raw.shape[1] != 2):
+            raise ValueError("edges must be a 2D array with 2 columns")
+        edges_arr = np.empty((0, 2), dtype=np.int32)
+    else:
+        if edges_raw.ndim == 1:
+            if edges_raw.size % 2 != 0:
+                raise ValueError("edges must have shape (num_edges, 2)")
+            edges_raw = edges_raw.reshape(-1, 2)
+        elif edges_raw.ndim != 2 or edges_raw.shape[1] != 2:
+            raise ValueError("edges must be a 2D array with 2 columns")
+        if not np.issubdtype(edges_raw.dtype, np.integer):
+            raise ValueError("edges must have an integer dtype")
+        if int(np.min(edges_raw)) < 0 or int(np.max(edges_raw)) >= num_vertices:
+            raise ValueError("edges contain out-of-range vertex indices")
+        edges_arr = edges_raw if edges_raw.dtype == np.int32 else edges_raw.astype(np.int32)
+
+    arc_transitions_raw = np.asarray(arc_transitions)
+    if arc_transitions_raw.ndim != 1:
+        raise ValueError("arc_transitions must be a 1D array")
+    if len(arc_transitions_raw) != len(edges_arr):
+        raise ValueError("arc_transitions length must match number of edges")
+
+    lambda_values_arr = np.asarray(lambda_values, dtype=np.float64)
+    if lambda_values_arr.ndim != 1:
+        raise ValueError("lambda_values must be a 1D array")
+
+    if len(edges_arr) == 0:
+        arc_transitions_arr = np.empty((0,), dtype=np.int32)
+    else:
+        if not np.issubdtype(arc_transitions_raw.dtype, np.integer):
+            raise ValueError("arc_transitions must have an integer dtype")
+        num_rates = len(lambda_values_arr)
+        if num_rates == 0 or int(np.min(arc_transitions_raw)) < 0 or int(np.max(arc_transitions_raw)) >= num_rates:
+            raise ValueError("arc_transitions contain out-of-range transition indices")
+        arc_transitions_arr = (
+            arc_transitions_raw if arc_transitions_raw.dtype == np.int32 else arc_transitions_raw.astype(np.int32)
+        )
+
+    return edges_arr, arc_transitions_arr, lambda_values_arr
 
 
 def _get_dense_state_scratchpad():
@@ -34,7 +88,7 @@ def _get_compute_state_scratchpad(num_vertices, num_edges):
     # Calculate exact max non-zeros for these inputs
     # Each edge contributes at most 2 non-zeros, plus the last row takes num_vertices.
     max_nnz = (num_edges * 2) + num_vertices
-    if getattr(_spn_scratchpad, "data", np.array([])).size < max_nnz:
+    if not hasattr(_spn_scratchpad, "data") or _spn_scratchpad.data.size < max_nnz:
         _spn_scratchpad.data = np.empty(max_nnz * 2, dtype=np.float64)
         _spn_scratchpad.indices = np.empty(max_nnz * 2, dtype=np.int32)
 
@@ -44,6 +98,26 @@ def _get_compute_state_scratchpad(num_vertices, num_edges):
         _spn_scratchpad.current_ptr,
         _spn_scratchpad.data,
         _spn_scratchpad.indices,
+    )
+
+
+def _get_aligned_csr_scratchpad(num_vertices: int, num_edges: int):
+    nnz_per_row, indptr, current_ptr, data, indices = _get_compute_state_scratchpad(num_vertices, num_edges)
+
+    if not hasattr(_spn_scratchpad, "diag") or _spn_scratchpad.diag.size < num_vertices:
+        cap = num_vertices * 2
+        _spn_scratchpad.diag = np.empty(cap, dtype=np.float64)
+        _spn_scratchpad.b_work = np.zeros(cap, dtype=np.float64)
+        _spn_scratchpad.b_work[0] = 1.0
+
+    return (
+        nnz_per_row,
+        indptr,
+        current_ptr,
+        data,
+        indices,
+        _spn_scratchpad.diag,
+        _spn_scratchpad.b_work,
     )
 
 
@@ -121,7 +195,7 @@ def _get_bicgstab_scratchpad(n: int):
 from spn_datasets.generator import ArrivableGraph as ArrGra
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _compute_state_equation_numba(
     num_vertices, edges, arc_transitions, lambda_values, nnz_per_row, indptr, current_ptr, data, indices
 ):
@@ -183,7 +257,7 @@ def _compute_state_equation_numba(
     return num_nnz
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _compute_state_equation_dense_numba(num_vertices, edges, arc_transitions, lambda_values, A_dense):
     for i in range(num_vertices):
         for j in range(num_vertices):
@@ -204,6 +278,111 @@ def _compute_state_equation_dense_numba(num_vertices, edges, arc_transitions, la
     last_row = num_vertices - 1
     for j in range(num_vertices):
         A_dense[last_row, j] = 1.0
+
+
+@numba.njit(
+    numba.int64(
+        numba.int64,
+        numba.int32[:, ::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.int32[::1],
+        numba.int32[::1],
+        numba.int32[::1],
+        numba.float64[::1],
+        numba.int32[::1],
+        numba.float64[::1],
+    ),
+    cache=True,
+    nogil=True,
+    boundscheck=True,
+)
+def _build_aligned_csr_numba(
+    num_vertices,
+    edges,
+    arc_transitions,
+    lambda_values,
+    nnz_per_row,
+    indptr,
+    current_ptr,
+    data,
+    indices,
+    diag,
+):
+    """Builds a row-aligned CSR matrix directly in scratchpad buffers.
+
+    Row 0 holds the normalization equation [1, ..., 1] with diag[0] = 1.0.
+    Row k (k >= 1) holds state k with one pre-aggregated diagonal entry diag[k]
+    followed by off-diagonal incoming edge rates. Self-loops (src == dst) are skipped.
+
+    Returns:
+        num_nnz (>= 0) on normal assembly, or -1 if state n - 1 is absorbing
+        (has no nonzero off-diagonal outgoing edges), in which case e_{n-1} is exact.
+    """
+    num_edges = len(edges)
+    last_state = num_vertices - 1
+
+    nnz_per_row[0] = num_vertices
+    diag[0] = 1.0
+    for i in range(1, num_vertices):
+        nnz_per_row[i] = 0
+        diag[i] = 0.0
+
+    last_state_has_outgoing = False
+
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        if src_idx == dest_idx:
+            continue
+        rate = lambda_values[arc_transitions[i]]
+        if rate == 0.0:
+            continue
+        if src_idx == last_state:
+            last_state_has_outgoing = True
+        if src_idx > 0:
+            diag[src_idx] -= rate
+        if dest_idx > 0:
+            nnz_per_row[dest_idx] += 1
+
+    if not last_state_has_outgoing:
+        return -1
+
+    for k in range(1, num_vertices):
+        if diag[k] != 0.0:
+            nnz_per_row[k] += 1
+
+    indptr[0] = 0
+    for i in range(num_vertices):
+        indptr[i + 1] = indptr[i] + nnz_per_row[i]
+    num_nnz = indptr[num_vertices]
+
+    for j in range(num_vertices):
+        indices[j] = j
+        data[j] = 1.0
+
+    for k in range(1, num_vertices):
+        pos = indptr[k]
+        if diag[k] != 0.0:
+            indices[pos] = k
+            data[pos] = diag[k]
+            pos += 1
+        current_ptr[k] = pos
+
+    for i in range(num_edges):
+        src_idx = edges[i, 0]
+        dest_idx = edges[i, 1]
+        if src_idx == dest_idx or dest_idx == 0:
+            continue
+        rate = lambda_values[arc_transitions[i]]
+        if rate == 0.0:
+            continue
+        pos = current_ptr[dest_idx]
+        indices[pos] = src_idx
+        data[pos] = rate
+        current_ptr[dest_idx] = pos + 1
+
+    return num_nnz
 
 
 from scipy.sparse import csr_array
@@ -227,13 +406,14 @@ def compute_state_equation(
         A tuple containing the sparse matrix for the system of equations
         and the target vector, already modified to be square (N, N).
     """
-    num_vertices = len(vertices)
+    vertices_arr = np.asarray(vertices)
+    if vertices_arr.ndim == 0 or vertices_arr.size == 0:
+        raise ValueError("vertices must be non-empty")
+    num_vertices = len(vertices_arr)
 
-    # Use Numba-optimized function for the core computation
-    edges_arr = np.asarray(edges, dtype=np.int32)
-    if edges_arr.ndim == 1:
-        # Ensure that the array is 2D, even if empty
-        edges_arr = edges_arr.reshape(-1, 2)
+    edges_arr, arc_transitions_arr, lambda_values_arr = _validate_state_equation_inputs(
+        num_vertices, edges, arc_transitions, lambda_values
+    )
 
     scratch_nnz, scratch_indptr, scratch_cur, scratch_data, scratch_indices = _get_compute_state_scratchpad(
         num_vertices, len(edges_arr)
@@ -242,8 +422,8 @@ def compute_state_equation(
     num_nnz = _compute_state_equation_numba(
         num_vertices,
         edges_arr,
-        np.asarray(arc_transitions, dtype=np.int32),
-        np.asarray(lambda_values, dtype=np.float64),
+        arc_transitions_arr,
+        lambda_values_arr,
         scratch_nnz,
         scratch_indptr,
         scratch_cur,
@@ -266,7 +446,7 @@ def compute_state_equation(
     return A_sq, b_sq
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _compute_average_markings_core(
     vertices, steady_state_probs, avg_tokens_per_place, present_tokens, token_to_idx, max_token
 ):
@@ -312,14 +492,31 @@ def _compute_average_markings_core(
 
 
 def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    max_token = np.max(vertices)
-    scratch_avg, scratch_present, scratch_token_idx = _get_avg_markings_scratchpad(vertices.shape[1], max_token)
+    vertices_arr = np.asarray(vertices)
+    if vertices_arr.ndim != 2 or vertices_arr.size == 0:
+        raise ValueError("vertices must be a non-empty 2D array")
+    if not np.issubdtype(vertices_arr.dtype, np.integer):
+        raise ValueError("vertices must have an integer dtype")
+
+    probs_arr = np.asarray(steady_state_probs, dtype=np.float64)
+    if probs_arr.ndim != 1 or probs_arr.size == 0:
+        raise ValueError("steady_state_probs must be a non-empty 1D array")
+    if probs_arr.shape[0] != vertices_arr.shape[0]:
+        raise ValueError("steady_state_probs length must match number of vertices")
+
+    if int(np.min(vertices_arr)) < 0:
+        raise ValueError("vertices must not contain negative token counts")
+    max_token = int(np.max(vertices_arr))
+    if max_token > _MAX_TOKEN_LIMIT:
+        raise ValueError(f"vertices max token count exceeds maximum supported limit ({_MAX_TOKEN_LIMIT})")
+
+    scratch_avg, scratch_present, scratch_token_idx = _get_avg_markings_scratchpad(vertices_arr.shape[1], max_token)
 
     marking_density_matrix, _ = _compute_average_markings_core(
-        vertices, steady_state_probs, scratch_avg, scratch_present, scratch_token_idx, max_token
+        vertices_arr, probs_arr, scratch_avg, scratch_present, scratch_token_idx, max_token
     )
 
-    avg_tokens_per_place = scratch_avg[: vertices.shape[1]].copy()
+    avg_tokens_per_place = scratch_avg[: vertices_arr.shape[1]].copy()
     return marking_density_matrix, avg_tokens_per_place
 
 
@@ -334,6 +531,7 @@ def compute_average_markings(vertices: np.ndarray, steady_state_probs: np.ndarra
     ),
     cache=True,
     nogil=True,
+    boundscheck=True,
 )
 def _csr_matvec_numba(n, data, indices, indptr, x, out):
     """Computes out = A @ x for an n x n CSR matrix without allocations."""
@@ -369,6 +567,7 @@ def _csr_matvec_numba(n, data, indices, indptr, x, out):
     ),
     cache=True,
     nogil=True,
+    boundscheck=True,
 )
 def _bicgstab_csr_jacobi_numba(
     n,
@@ -523,6 +722,7 @@ def _bicgstab_csr_jacobi_numba(
     ),
     cache=True,
     nogil=True,
+    boundscheck=True,
 )
 def _verify_and_normalize_dense_numba(A_dense, b_sq, cand, tol):
     """Fused finiteness check, L2 residual check, negative clipping, and in-place normalization.
@@ -771,24 +971,162 @@ def solve_for_steady_state(A_sq: csr_array, b_sq: np.ndarray) -> np.ndarray:
     return None
 
 
+def _solve_sparse_direct(
+    num_vertices: int,
+    edges: np.ndarray,
+    arc_transitions: np.ndarray,
+    transition_rates: np.ndarray,
+) -> np.ndarray | None:
+    """Assembles a row-aligned CSR system in scratchpad buffers and solves directly for steady-state probabilities."""
+    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
+        num_vertices, edges, arc_transitions, transition_rates
+    )
+    try:
+        if not edges_arr.flags.c_contiguous:
+            edges_arr = np.ascontiguousarray(edges_arr, dtype=np.int32)
+        if not arc_transitions_arr.flags.c_contiguous:
+            arc_transitions_arr = np.ascontiguousarray(arc_transitions_arr, dtype=np.int32)
+        if not rates_arr.flags.c_contiguous:
+            rates_arr = np.ascontiguousarray(rates_arr, dtype=np.float64)
+
+        if not np.all(np.isfinite(rates_arr)):
+            return None
+
+        (
+            scratch_nnz,
+            scratch_indptr,
+            scratch_cur,
+            scratch_data,
+            scratch_indices,
+            scratch_diag,
+            scratch_b_work,
+        ) = _get_aligned_csr_scratchpad(num_vertices, len(edges_arr))
+
+        num_nnz = _build_aligned_csr_numba(
+            num_vertices,
+            edges_arr,
+            arc_transitions_arr,
+            rates_arr,
+            scratch_nnz,
+            scratch_indptr,
+            scratch_cur,
+            scratch_data,
+            scratch_indices,
+            scratch_diag,
+        )
+
+        if num_nnz < 0:
+            probs = np.zeros(num_vertices, dtype=np.float64)
+            probs[-1] = 1.0
+            return probs
+
+        data_view = scratch_data[:num_nnz]
+        indices_view = scratch_indices[:num_nnz]
+        indptr_view = scratch_indptr[: num_vertices + 1]
+        diag_view = scratch_diag[:num_vertices]
+        b_work = scratch_b_work[:num_vertices]
+
+        if num_vertices <= 512 and (num_nnz / (num_vertices * num_vertices)) > 0.25:
+            A_work = csr_array(
+                (data_view.copy(), indices_view.copy(), indptr_view.copy()),
+                shape=(num_vertices, num_vertices),
+            )
+            A_work.sum_duplicates()
+            probs, info = _solve_dense_square(A_work, b_work, 1.0)
+            return probs if info == 0 else None
+
+        (
+            scratch_inv_diag,
+            scratch_x,
+            scratch_r,
+            scratch_rtilde,
+            scratch_p,
+            scratch_phat,
+            scratch_v,
+            scratch_shat,
+            scratch_t,
+        ) = _get_bicgstab_scratchpad(num_vertices)
+
+        info = _bicgstab_csr_jacobi_numba(
+            num_vertices,
+            data_view,
+            indices_view,
+            indptr_view,
+            diag_view,
+            b_work,
+            1e-5,
+            1e-5,
+            min(200, num_vertices),
+            scratch_inv_diag,
+            scratch_x,
+            scratch_r,
+            scratch_rtilde,
+            scratch_p,
+            scratch_phat,
+            scratch_v,
+            scratch_shat,
+            scratch_t,
+        )
+        if info == 0:
+            probs = scratch_x[:num_vertices].copy()
+            probs[probs < 0] = 0
+            prob_sum = probs.sum()
+            if prob_sum > 1e-9:
+                probs /= prob_sum
+                return probs
+            return None
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            A_work = csr_array(
+                (data_view.copy(), indices_view.copy(), indptr_view.copy()),
+                shape=(num_vertices, num_vertices),
+            )
+            A_work.sum_duplicates()
+
+            if num_vertices <= 512:
+                probs, info = _solve_dense_square(A_work, b_work, 1.0)
+                return probs if info == 0 else None
+
+            inv_diag_gmres = scratch_inv_diag[:num_vertices].copy()
+            M = LinearOperator((num_vertices, num_vertices), matvec=lambda v: inv_diag_gmres * v, dtype=np.float64)
+            cand, info = gmres(A_work, b_work, rtol=1e-5, atol=1e-5, restart=30, maxiter=100, M=M)
+            if info == 0 and np.all(np.isfinite(cand)):
+                probs = cand.ravel().copy()
+            else:
+                probs, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var = lsqr(
+                    A_work, b_work, atol=1e-5, btol=1e-5
+                )
+                if istop not in (1, 2):
+                    return None
+                probs = probs.ravel()
+
+            probs[probs < 0] = 0
+            prob_sum = probs.sum()
+            if prob_sum > 1e-9:
+                probs /= prob_sum
+                return probs
+            return None
+    except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
+        return None
+
+
 def _run_sgn_task(
     vertices, edges, arc_transitions, transition_rates
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Helper to run a single SGN task."""
-    if vertices.size == 0:
+    vertices_raw = np.asarray(vertices)
+    if vertices_raw.size == 0:
         return None, None, None, False
 
-    vertices_np = np.asarray(vertices, dtype=np.int32)
+    vertices_np = vertices_raw if vertices_raw.dtype == np.int32 else np.asarray(vertices_raw, dtype=np.int32)
     num_vertices = len(vertices_np)
+    edges_arr, arc_transitions_arr, rates_arr = _validate_state_equation_inputs(
+        num_vertices, edges, arc_transitions, transition_rates
+    )
     steady_state_probs = None
 
     if num_vertices <= _DENSE_STATE_LIMIT:
-        edges_arr = np.asarray(edges, dtype=np.int32)
-        if edges_arr.ndim == 1:
-            edges_arr = edges_arr.reshape(-1, 2)
-        arc_transitions_arr = np.asarray(arc_transitions, dtype=np.int32)
-        rates_arr = np.asarray(transition_rates, dtype=np.float64)
-
         dense_A_buf, dense_b_buf = _get_dense_state_scratchpad()
         A_dense = dense_A_buf[: num_vertices * num_vertices].reshape(num_vertices, num_vertices)
         b_sq = dense_b_buf[:num_vertices]
@@ -803,8 +1141,7 @@ def _run_sgn_task(
         except (np.linalg.LinAlgError, ValueError, MatrixRankWarning):
             pass
     else:
-        state_matrix, target_vector = compute_state_equation(vertices_np, edges, arc_transitions, transition_rates)
-        steady_state_probs = solve_for_steady_state(state_matrix, target_vector)
+        steady_state_probs = _solve_sparse_direct(num_vertices, edges_arr, arc_transitions_arr, rates_arr)
 
     if steady_state_probs is None:
         return None, None, None, False
@@ -867,7 +1204,7 @@ def is_connected(petri_net_matrix):
     return _is_connected_core(petri_net_matrix, scratch_visited, scratch_queue)
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _is_connected_core(petri_net_matrix, visited, queue):
     """Checks if the Petri net is weakly connected (single component).
 
@@ -962,7 +1299,7 @@ def _is_connected_core(petri_net_matrix, visited, queue):
     return count == num_nodes
 
 
-@numba.jit(nopython=True, cache=True)
+@numba.jit(nopython=True, cache=True, boundscheck=True)
 def _compute_qualitative_properties_core(
     vertices: np.ndarray,
     edges: np.ndarray,
@@ -1053,8 +1390,8 @@ def compute_qualitative_properties(
     - is_safe: True if the number of tokens in any place never exceeds 1.
     - max_tokens: The maximum number of tokens in any place across all reachable markings.
     """
-    vertices_arr = np.asarray(vertices, dtype=np.int32)
-    if vertices_arr.size == 0:
+    vertices_raw = np.asarray(vertices)
+    if vertices_raw.size == 0:
         return {
             "is_deadlock_free": False,
             "is_reversible": False,
@@ -1062,8 +1399,23 @@ def compute_qualitative_properties(
             "max_tokens": 0,
         }
 
+    num_vertices = len(vertices_raw)
+    edges_raw = np.asarray(edges)
+    if edges_raw.size == 0:
+        if edges_raw.ndim not in (1, 2) or (edges_raw.ndim == 2 and edges_raw.shape[1] != 2):
+            raise ValueError("edges must be a 2D array with 2 columns")
+        edges_arr = np.empty((0, 2), dtype=np.int32)
+    else:
+        if edges_raw.ndim != 2 or edges_raw.shape[1] != 2:
+            raise ValueError("edges must be a 2D array with 2 columns")
+        if not np.issubdtype(edges_raw.dtype, np.integer):
+            raise ValueError("edges must have an integer dtype")
+        if int(np.min(edges_raw)) < 0 or int(np.max(edges_raw)) >= num_vertices:
+            raise ValueError("edges contain out-of-range vertex indices")
+        edges_arr = edges_raw if edges_raw.dtype == np.int32 else edges_raw.astype(np.int32)
+
     # Ensure types for Numba signature match (zero-copy when already np.int32)
-    edges_arr = np.asarray(edges, dtype=np.int32)
+    vertices_arr = vertices_raw if vertices_raw.dtype == np.int32 else vertices_raw.astype(np.int32)
 
     # ⚡ Bolt Optimization: Replace Python `set()` and `deque` based property calculations
     # with a Numba compiled core function that uses flat adjacency arrays and integer queues.
