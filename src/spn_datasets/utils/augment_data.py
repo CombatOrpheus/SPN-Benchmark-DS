@@ -45,21 +45,33 @@ def setup_arg_parser():
     return parser
 
 
-def load_dataset(filepath):
-    """Loads a full dataset from an HDF5 or JSONL file."""
+def load_dataset(filepath, keys=None):
+    """Loads a dataset from an HDF5 or JSONL file, optionally projecting to specific keys."""
     filepath = Path(filepath)
     file_ext = filepath.suffix
     samples = []
     print(f"Loading dataset from {filepath}...")
     if file_ext == ".hdf5":
-        with SPNDataReader(filepath) as reader:
+        with SPNDataReader(filepath, keys=keys) as reader:
             for sample in tqdm(reader, total=len(reader), desc="Loading HDF5 samples"):
                 samples.append(sample)
     elif file_ext == ".jsonl":
+        if keys is not None:
+            if isinstance(keys, (str, bytes)):
+                raise TypeError("keys must be an iterable of column names (str), not str or bytes.")
+            key_set = set(keys)
+            for k in key_set:
+                if not isinstance(k, str):
+                    raise TypeError(f"All keys must be strings, got {type(k).__name__}.")
+        else:
+            key_set = None
         with open(filepath, "r") as f:
             next(f)  # Skip config line
             for line in tqdm(f, desc="Loading JSONL samples"):
-                samples.append(json.loads(line))
+                sample = json.loads(line)
+                if key_set is not None:
+                    sample = {k: v for k, v in sample.items() if k in key_set}
+                samples.append(sample)
     else:
         raise ValueError(f"Unsupported file type: {file_ext}")
     print(f"Loaded {len(samples)} samples.")
@@ -115,7 +127,7 @@ def main():
     if not input_path.exists():
         print(f"Error: Input file not found at {input_path}")
         return
-    input_samples = load_dataset(input_path)
+    input_samples = load_dataset(input_path, keys=("petri_net",))
 
     if not input_samples:
         print("No samples found in the input dataset. Exiting.")
@@ -130,7 +142,15 @@ def main():
     else:
         worker_config = {**config, "number_of_parallel_jobs": 1}
         augmented_lists = Parallel(n_jobs=parallel_jobs)(
-            delayed(augment_sample)(sample, worker_config) for sample in tqdm(input_samples, desc="Augmenting samples")
+            delayed(augment_sample)(
+                (
+                    {"petri_net": sample["petri_net"]}
+                    if isinstance(sample, dict) and "petri_net" in sample and len(sample) > 1
+                    else sample
+                ),
+                worker_config,
+            )
+            for sample in tqdm(input_samples, desc="Augmenting samples")
         )
 
     # Flatten the list of lists
