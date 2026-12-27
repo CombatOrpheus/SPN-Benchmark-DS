@@ -130,7 +130,7 @@ def package_dataset(config, data):
     save_dir = Path(config["output_grid_location"])
     output_format = config.get("output_format", "hdf5")
     output_file = config.get("output_file", f"grid_dataset.{output_format}")
-    output_path = save_dir / output_file
+    output_path = DU.resolve_contained_path(save_dir, output_file)
 
     DU.create_directory(save_dir)
 

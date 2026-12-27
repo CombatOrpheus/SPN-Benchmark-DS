@@ -181,8 +181,27 @@ def run_generation_from_config(config):
     """Runs the SPN generation process from a configuration dictionary."""
     output_format = config.get("output_format", "hdf5")
     output_dir = Path(config["output_data_location"]) / f"data_{output_format}"
+    resolved_output_dir = output_dir.resolve()
+    output_path = DU.resolve_contained_path(output_dir, config["output_file"])
+
+    compression = config.get("jsonl_compression", "none")
+    if output_format == "jsonl":
+        rel_output = output_path.relative_to(resolved_output_dir)
+        if compression == "gzip":
+            output_path = DU.resolve_contained_path(output_dir, rel_output.with_suffix(".jsonl.gz"))
+        elif compression == "zstandard":
+            output_path = DU.resolve_contained_path(output_dir, rel_output.with_suffix(".jsonl.zst"))
+        elif compression == "lz4":
+            output_path = DU.resolve_contained_path(output_dir, rel_output.with_suffix(".jsonl.lz4"))
+        elif output_path.suffix != ".jsonl":
+            output_path = DU.resolve_contained_path(output_dir, rel_output.with_suffix(".jsonl"))
+
+    report_output_path = None
+    if config.get("enable_statistics_report"):
+        rel_output = output_path.relative_to(resolved_output_dir)
+        report_output_path = DU.resolve_contained_path(output_dir, rel_output.with_suffix(".html"))
+
     DU.create_directory(output_dir)
-    output_path = output_dir / config["output_file"]
 
     generator = DatasetGenerator(config)
     all_samples = generator.generate_dataset()
@@ -190,6 +209,9 @@ def run_generation_from_config(config):
     if not all_samples:
         print("No samples were generated. Skipping file writing and reporting.")
         return
+
+    # Re-verify containment right before writing in case filesystem state changed during generation
+    output_path = DU.resolve_contained_path(output_dir, output_path.relative_to(resolved_output_dir))
 
     if output_format == "hdf5":
         with h5py.File(output_path, "w") as hf:
@@ -199,11 +221,9 @@ def run_generation_from_config(config):
             hf.attrs["total_samples_written"] = len(all_samples)
         print(f"HDF5 file '{output_path}' created successfully.")
     elif output_format == "jsonl":
-        compression = config.get("jsonl_compression", "none")
         if compression == "gzip":
             import gzip
 
-            output_path = output_path.with_suffix(".jsonl.gz")
             with gzip.open(output_path, "wt", encoding="utf-8") as f:
                 f.write(json.dumps(config, cls=FW.NumpyEncoder) + "\n")
                 for sample in tqdm(all_samples, desc="Writing to JSONL (gzip)"):
@@ -211,7 +231,6 @@ def run_generation_from_config(config):
         elif compression == "zstandard":
             import zstandard as zstd
 
-            output_path = output_path.with_suffix(".jsonl.zst")
             cctx = zstd.ZstdCompressor(level=3)
             with open(output_path, "wb") as f:
                 with cctx.stream_writer(f) as compressor:
@@ -221,14 +240,11 @@ def run_generation_from_config(config):
         elif compression == "lz4":
             import lz4.frame
 
-            output_path = output_path.with_suffix(".jsonl.lz4")
             with lz4.frame.open(output_path, "wb") as f:
                 f.write((json.dumps(config, cls=FW.NumpyEncoder) + "\n").encode("utf-8"))
                 for sample in tqdm(all_samples, desc="Writing to JSONL (lz4)"):
                     FW.write_to_jsonl(f, sample)
         else:
-            if output_path.suffix != ".jsonl":
-                output_path = output_path.with_suffix(".jsonl")
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(json.dumps(config, cls=FW.NumpyEncoder) + "\n")
                 for sample in tqdm(all_samples, desc="Writing to JSONL"):
@@ -237,7 +253,7 @@ def run_generation_from_config(config):
 
     if config.get("enable_statistics_report"):
         print("Generating statistical report...")
-        report_output_path = output_path.with_suffix(".html")
+        report_output_path = DU.resolve_contained_path(output_dir, report_output_path.relative_to(resolved_output_dir))
         try:
             stats_df, report_config = gen_stats.load_data(output_path)
             if not stats_df.empty:

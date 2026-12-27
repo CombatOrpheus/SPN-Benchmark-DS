@@ -2,19 +2,21 @@
 from pathlib import Path
 import openpyxl
 from openpyxl import Workbook
+from spn_datasets.utils import DataUtil as DU
 
 
 class ExcelTool:
     def __init__(self, path, book_name_xls, sheet_name_xls):
         super(ExcelTool, self).__init__()
         self.path = Path(path)
+        DU.resolve_contained_path(self.path, book_name_xls)
         # Ensure the file extension is .xlsx
         book_path = Path(book_name_xls)
         if book_path.suffix != ".xlsx":
             self.book_name_xls = book_path.with_suffix(".xlsx")
         else:
             self.book_name_xls = book_path
-        self.excel_loc = self.path / self.book_name_xls
+        self.excel_loc = DU.resolve_contained_path(self.path, self.book_name_xls)
         self.sheet_name_xls = sheet_name_xls
 
     def write_xls(self, value):

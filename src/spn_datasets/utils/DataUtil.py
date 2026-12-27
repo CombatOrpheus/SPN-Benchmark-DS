@@ -1,10 +1,67 @@
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
 import toml
 import numpy as np
 
 _SPN_MU_PATTERN = re.compile(r'"spn_mu"\s*:\s*(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}])')
+
+
+def resolve_contained_path(base_dir, user_path, *, allow_subdirectories=True):
+    """Resolves user_path inside base_dir and rejects path traversal, absolute paths, or symlink escapes.
+
+    Args:
+        base_dir (str | os.PathLike): The configured base directory that must contain the resolved path.
+        user_path (str | os.PathLike): Relative filename or path segment provided by config or user input.
+        allow_subdirectories (bool, optional): If False, rejects path separators and requires a single
+            path segment. Defaults to True.
+
+    Returns:
+        Path: The resolved target path guaranteed to be strictly inside base_dir.
+
+    Raises:
+        ValueError: If user_path is empty, absolute, contains '..' traversal segments, contains
+            disallowed path separators, or resolves outside base_dir (including via symlinks).
+    """
+    if user_path is None or not isinstance(user_path, (str, os.PathLike)):
+        raise ValueError(f"Output path must be a non-empty string or PathLike, got {type(user_path).__name__}.")
+
+    user_path_str = os.fspath(user_path)
+    if not isinstance(user_path_str, str) or not user_path_str.strip():
+        raise ValueError("Output path must not be empty.")
+
+    if "\x00" in user_path_str:
+        raise ValueError("Output path must not contain NUL bytes.")
+
+    if (
+        user_path_str.startswith(("/", "\\"))
+        or Path(user_path_str).is_absolute()
+        or PureWindowsPath(user_path_str).drive
+    ):
+        raise ValueError(f"Output path must be relative to '{base_dir}', got absolute path '{user_path_str}'.")
+
+    raw_parts = [part for part in re.split(r"[/\\]", user_path_str) if part]
+    if not raw_parts or any(part == ".." for part in raw_parts):
+        raise ValueError(f"Output path must not contain parent directory traversal ('..'): '{user_path_str}'.")
+
+    if not allow_subdirectories:
+        if "/" in user_path_str or "\\" in user_path_str or len(raw_parts) != 1 or raw_parts[0] in (".", ".."):
+            raise ValueError(f"Expected a single safe path segment without path separators, got '{user_path_str}'.")
+
+    candidate = Path(user_path_str)
+    if not candidate.parts or ".." in candidate.parts or candidate.parts == (".",):
+        raise ValueError(f"Invalid relative output path: '{user_path_str}'.")
+
+    resolved_base = Path(base_dir).resolve()
+    resolved_target = (resolved_base / candidate).resolve()
+
+    if resolved_target == resolved_base or not resolved_target.is_relative_to(resolved_base):
+        raise ValueError(
+            f"Output path '{user_path_str}' escapes base directory '{resolved_base}' (resolved to '{resolved_target}')."
+        )
+
+    return resolved_target
 
 
 def create_directory(path):
