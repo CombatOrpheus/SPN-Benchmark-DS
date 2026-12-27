@@ -82,9 +82,9 @@ def test_generate_lambda_variations(mock_rate_task, base_petri_matrix):
     assert mock_rate_task.call_count == 5
     for var in variations:
         assert np.issubdtype(var["spn_labda"].dtype, np.integer)
-        assert var["arr_vlist"].dtype == int
-        assert var["arr_edge"].dtype == int
-        assert var["arr_tranidx"].dtype == int
+        assert var["arr_vlist"].dtype == np.int32
+        assert var["arr_edge"].dtype == np.int32
+        assert var["arr_tranidx"].dtype == np.int32
         assert var["is_deadlock_free"] is True
         assert var["is_reversible"] is True
         assert var["is_safe"] is True
@@ -550,9 +550,9 @@ def test_generate_lambda_variations_empty_edges_and_tranidx_shapes(mock_rate_tas
     assert len(variations) == 2
     for var in variations:
         assert var["arr_edge"].shape == (0, 2)
-        assert var["arr_edge"].dtype == int
+        assert var["arr_edge"].dtype == np.int32
         assert var["arr_tranidx"].shape == (0,)
-        assert var["arr_tranidx"].dtype == int
+        assert var["arr_tranidx"].dtype == np.int32
 
 
 @patch("spn_datasets.generator.SPN.generate_stochastic_net_task_with_rates")

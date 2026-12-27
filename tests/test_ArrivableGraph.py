@@ -231,9 +231,9 @@ def test_sparse_bfs_matches_dense_reference():
         )
         assert got_b is ref_b
         assert got_n == ref_n
-        assert got_v.dtype == ref_v.dtype
-        assert got_e.dtype == ref_e.dtype
-        assert got_t.dtype == ref_t.dtype
+        assert got_v.dtype == np.int32
+        assert got_e.dtype == np.int32
+        assert got_t.dtype == np.int32
         assert np.array_equal(got_v, ref_v)
         assert np.array_equal(got_e, ref_e)
         assert np.array_equal(got_t, ref_t)
@@ -266,9 +266,9 @@ def test_return_unbounded_graph_flag(simple_petri_net):
     assert v_skip.shape == (0, 2)
     assert e_skip.shape == (0, 2)
     assert t_skip.shape == (0,)
-    assert v_skip.dtype == np.int64
-    assert e_skip.dtype == np.int64
-    assert t_skip.dtype == np.int64
+    assert v_skip.dtype == np.int32
+    assert e_skip.dtype == np.int32
+    assert t_skip.dtype == np.int32
 
     # Also test max_markings_to_explore trigger
     v_max_def, _, _, _, b_max_def = generate_reachability_graph(
@@ -337,9 +337,9 @@ def test_min_markings_early_exit_and_scratchpad_isolation(simple_petri_net):
     assert v_below.shape == (2, 2)
     assert e_below.shape == (1, 2)
     assert t_below.shape == (1,)
-    assert v_below.dtype == np.int64
-    assert e_below.dtype == np.int64
-    assert t_below.dtype == np.int64
+    assert v_below.dtype == np.int32
+    assert e_below.dtype == np.int32
+    assert t_below.dtype == np.int32
 
     # Returned arrays must never alias thread-local scratchpad buffers
     sp = ArrivableGraph._scratchpad
@@ -360,20 +360,20 @@ def test_min_markings_early_exit_and_scratchpad_isolation(simple_petri_net):
     assert not np.shares_memory(e_eq, sp.reach_dst)
     assert not np.shares_memory(t_eq, sp.edge_indices)
 
-    # Above threshold (min_markings=3 > 2): returns empty int64 arrays while preserving is_bounded=True
+    # Above threshold (min_markings=3 > 2): returns empty int32 arrays while preserving is_bounded=True
     v_above, e_above, t_above, n_above, b_above = generate_reachability_graph(simple_petri_net, min_markings=3)
     assert b_above is True
     assert n_above == 1
     assert v_above.shape == (0, 2)
     assert e_above.shape == (0, 2)
     assert t_above.shape == (0,)
-    assert v_above.dtype == np.int64
-    assert e_above.dtype == np.int64
-    assert t_above.dtype == np.int64
+    assert v_above.dtype == np.int32
+    assert e_above.dtype == np.int32
+    assert t_above.dtype == np.int32
 
 
 def test_zero_edge_graph_and_smaller_max_markings_reuse():
-    """Verify edge_count == 0 produces (0, 2) int64 edges and smaller calls reuse larger scratchpad cleanly."""
+    """Verify edge_count == 0 produces (0, 2) int32 edges and smaller calls reuse larger scratchpad cleanly."""
     # First call with a larger max_markings_to_explore grows table_keys/table_values
     pre_big = np.array([[1, 0], [0, 1]], dtype=np.int64)
     post_big = np.array([[0, 1], [1, 0]], dtype=np.int64)
@@ -393,9 +393,54 @@ def test_zero_edge_graph_and_smaller_max_markings_reuse():
     assert v.shape == (1, 2)
     assert e.shape == (0, 2)
     assert t.shape == (0,)
-    assert v.dtype == np.int64
-    assert e.dtype == np.int64
-    assert t.dtype == np.int64
+    assert v.dtype == np.int32
+    assert e.dtype == np.int32
+    assert t.dtype == np.int32
+
+
+def test_generate_reachability_graph_rejects_int32_overflow_bounds(simple_petri_net):
+    """Limits or matrix values exceeding int32 range raise ValueError instead of overflowing."""
+    int32_max = int(np.iinfo(np.int32).max)
+    int32_min = int(np.iinfo(np.int32).min)
+
+    with pytest.raises(ValueError, match="place_upper_limit"):
+        generate_reachability_graph(simple_petri_net, place_upper_limit=int32_max + 1)
+
+    with pytest.raises(ValueError, match="place_upper_limit"):
+        generate_reachability_graph(simple_petri_net, place_upper_limit=int32_min - 1)
+
+    with pytest.raises(ValueError, match="max_markings_to_explore"):
+        generate_reachability_graph(simple_petri_net, max_markings_to_explore=int32_max + 1)
+
+    with pytest.raises(ValueError, match="max_markings_to_explore"):
+        generate_reachability_graph(simple_petri_net, max_markings_to_explore=int32_min - 1)
+
+    overflow_marking_net = np.array([[1, 0, int32_max + 1], [0, 1, 0]], dtype=np.int64)
+    with pytest.raises(ValueError, match="incidence_matrix_with_initial"):
+        generate_reachability_graph(overflow_marking_net)
+
+    overflow_arc_net = np.array([[0, int32_max + 1, 1], [0, 0, 0]], dtype=np.int64)
+    with pytest.raises(ValueError, match="incidence_matrix_with_initial"):
+        generate_reachability_graph(overflow_arc_net)
+
+
+def test_bfs_core_place_upper_limit_check_no_int32_wraparound():
+    """64-bit intermediate addition detects current_marking + delta > place_upper_limit near int32 max."""
+    int32_max = int(np.iinfo(np.int32).max)
+    # T1 has pre=0, post=2 (delta=+2), initial marking = int32_max - 1, place_upper_limit = int32_max.
+    # In 32-bit signed arithmetic, (int32_max - 1) + 2 wraps to int32_min, which would falsely appear <= limit.
+    net = np.array([[0, 2, int32_max - 1]], dtype=np.int32)
+
+    v, e, t, n, bounded = generate_reachability_graph(net, place_upper_limit=int32_max, max_markings_to_explore=10)
+    assert bounded is False
+    assert n == 1
+    assert v.dtype == np.int32
+    assert e.dtype == np.int32
+    assert t.dtype == np.int32
+    assert v.shape == (1, 1)
+    assert v[0, 0] == int32_max - 1
+    assert e.shape == (0, 2)
+    assert t.shape == (0,)
 
 
 @pytest.mark.parametrize("bad_max_markings", [0, -1, -100, False])

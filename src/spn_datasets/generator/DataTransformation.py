@@ -264,10 +264,6 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
     arc_transitions_int32 = (
         np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
     )
-
-    arr_vlist = vertices.astype(int)
-    arr_edge = edges.astype(int) if edges.size > 0 else np.empty((0, 2), dtype=int)
-    arr_tranidx = arc_transitions.astype(int) if arc_transitions.size > 0 else np.empty((0,), dtype=int)
     qual_props = SPN.compute_qualitative_properties(vertices_int32, edges_int32)
 
     if max_attempts is None:
@@ -287,9 +283,9 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
         if success:
             result = {
                 "petri_net": petri_net_matrix,
-                "arr_vlist": arr_vlist,
-                "arr_edge": arr_edge,
-                "arr_tranidx": arr_tranidx,
+                "arr_vlist": vertices_int32,
+                "arr_edge": edges_int32,
+                "arr_tranidx": arc_transitions_int32,
                 "spn_labda": lambda_values,
                 "spn_steadypro": probs,
                 "spn_markdens": density,

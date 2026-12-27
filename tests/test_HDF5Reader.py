@@ -669,3 +669,75 @@ def test_keys_projection_zero_hdf5_reads_on_unused_columns(packed_hdf5_path, leg
 
     assert accessed
     assert all(name.endswith("/petri_net") for name in accessed)
+
+
+def test_packed_hdf5_int32_and_legacy_int64_reachability_round_trip(tmp_path):
+    """write_packed_hdf5 stores int32 reachability arrays with int64 ptrs, and SPNDataReader reads both int32 and legacy int64."""
+    from spn_datasets.generator.SPN import filter_spn
+    from spn_datasets.utils.FileWriter import write_packed_hdf5
+
+    petri_net = np.array(
+        [
+            [1, 0, 0, 0, 0, 1, 2],
+            [0, 1, 0, 1, 0, 0, 0],
+            [0, 0, 1, 0, 1, 0, 0],
+        ],
+        dtype=np.int32,
+    )
+
+    samples_int32 = []
+    for seed in range(4):
+        np.random.seed(seed)
+        res, ok = filter_spn(petri_net, place_upper_bound=10, marks_lower_limit=2, marks_upper_limit=500)
+        assert ok is True
+        samples_int32.append(res)
+
+    int32_path = tmp_path / "packed_int32.hdf5"
+    with h5py.File(int32_path, "w") as hf:
+        write_packed_hdf5(hf, samples_int32)
+
+    with h5py.File(int32_path, "r") as hf:
+        for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+            assert hf[f"{key}_data"].dtype == np.int32
+            assert hf[f"{key}_ptr"].dtype == np.int64
+
+    with SPNDataReader(int32_path, batch_size=2) as reader:
+        assert len(reader) == len(samples_int32)
+        for idx, (loaded, expected) in enumerate(zip(reader, samples_int32)):
+            for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+                assert loaded[key].dtype == np.int32
+                np.testing.assert_array_equal(loaded[key], expected[key])
+            direct = reader.get_sample(idx)
+            for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+                assert direct[key].dtype == np.int32
+                np.testing.assert_array_equal(direct[key], expected[key])
+
+    # Legacy int64 packed archive remains readable with exact values
+    samples_int64 = [
+        {
+            **s,
+            "arr_vlist": s["arr_vlist"].astype(np.int64),
+            "arr_edge": s["arr_edge"].astype(np.int64),
+            "arr_tranidx": s["arr_tranidx"].astype(np.int64),
+        }
+        for s in samples_int32
+    ]
+    legacy_int64_path = tmp_path / "packed_legacy_int64.hdf5"
+    with h5py.File(legacy_int64_path, "w") as hf:
+        write_packed_hdf5(hf, samples_int64)
+
+    with h5py.File(legacy_int64_path, "r") as hf:
+        for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+            assert hf[f"{key}_data"].dtype == np.int64
+            assert hf[f"{key}_ptr"].dtype == np.int64
+
+    with SPNDataReader(legacy_int64_path, batch_size=2) as reader:
+        assert len(reader) == len(samples_int64)
+        for idx, (loaded, expected) in enumerate(zip(reader, samples_int64)):
+            for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+                assert loaded[key].dtype == np.int64
+                np.testing.assert_array_equal(loaded[key], expected[key])
+            direct = reader.get_sample(idx)
+            for key in ("arr_vlist", "arr_edge", "arr_tranidx"):
+                assert direct[key].dtype == np.int64
+                np.testing.assert_array_equal(direct[key], expected[key])

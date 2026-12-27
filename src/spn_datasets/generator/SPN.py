@@ -1414,7 +1414,7 @@ def compute_qualitative_properties(
             raise ValueError("edges contain out-of-range vertex indices")
         edges_arr = edges_raw if edges_raw.dtype == np.int32 else edges_raw.astype(np.int32)
 
-    # Ensure types for Numba signature match
+    # Ensure types for Numba signature match (zero-copy when already np.int32)
     vertices_arr = vertices_raw if vertices_raw.dtype == np.int32 else vertices_raw.astype(np.int32)
 
     # ⚡ Bolt Optimization: Replace Python `set()` and `deque` based property calculations
@@ -1460,11 +1460,16 @@ def _create_spn_result_dict(
     average_markings,
 ) -> Dict[str, Any]:
     """Creates a dictionary for SPN results."""
+    arr_vlist = np.asarray(vertices, dtype=np.int32)
+    arr_edge = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
+    arr_tranidx = (
+        np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
+    )
     result = {
         "petri_net": petri_net_matrix,
-        "arr_vlist": vertices.astype(int),
-        "arr_edge": edges.astype(int) if edges.size > 0 else np.empty((0, 2), dtype=int),
-        "arr_tranidx": arc_transitions.astype(int) if arc_transitions.size > 0 else np.empty((0,), dtype=int),
+        "arr_vlist": arr_vlist,
+        "arr_edge": arr_edge,
+        "arr_tranidx": arr_tranidx,
         "spn_labda": firing_rates,
         "spn_steadypro": steady_state_probs,
         "spn_markdens": marking_densities,
@@ -1472,7 +1477,7 @@ def _create_spn_result_dict(
         "spn_mu": float(average_markings.sum()),
     }
 
-    qual_props = compute_qualitative_properties(vertices, edges)
+    qual_props = compute_qualitative_properties(arr_vlist, arr_edge)
     result.update(qual_props)
     return result
 
@@ -1541,9 +1546,9 @@ def get_spn_info(
 ) -> Tuple[Dict[str, Any], bool]:
     """Retrieves SPN info for a given structure and rates."""
     petri_net_matrix = np.asarray(petri_net_matrix)  # Ensure it's a numpy array
-    vertices = np.asarray(vertices)
-    edges = np.asarray(edges)
-    arc_transitions = np.asarray(arc_transitions)
+    vertices = np.asarray(vertices, dtype=np.int32)
+    edges = np.asarray(edges, dtype=np.int32)
+    arc_transitions = np.asarray(arc_transitions, dtype=np.int32)
     transition_rates = np.asarray(transition_rates)
     if not is_connected(petri_net_matrix) or vertices.size == 0:
         return {}, False
