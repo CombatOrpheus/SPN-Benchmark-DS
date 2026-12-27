@@ -198,6 +198,7 @@ def test_augment_data_main_flat_parallelism_preserves_metadata_config():
         create_dummy_hdf5_dataset(input_file, num_samples=2)
         config_data = {
             "number_of_parallel_jobs": 4,
+            "min_parallel_augment_samples": 1,
             "min_parallel_candidates": 1,
             "enable_add_edge": True,
             "enable_delete_edge": True,
@@ -212,13 +213,18 @@ def test_augment_data_main_flat_parallelism_preserves_metadata_config():
 
         outer_n_jobs = []
 
-        def fake_outer_parallel(n_jobs):
-            outer_n_jobs.append(n_jobs)
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                outer_n_jobs.append(n_jobs)
 
-            def runner(tasks):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
                 return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
-
-            return runner
 
         with (
             patch.object(
@@ -226,7 +232,7 @@ def test_augment_data_main_flat_parallelism_preserves_metadata_config():
                 "argv",
                 ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
             ),
-            patch("spn_datasets.utils.augment_data.Parallel", side_effect=fake_outer_parallel),
+            patch("spn_datasets.utils.augment_data.Parallel", side_effect=FakeParallel),
             patch("spn_datasets.generator.DataTransformation.Parallel") as mock_inner_parallel,
             patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
         ):
@@ -287,8 +293,9 @@ def test_load_dataset_with_and_without_keys_hdf5_and_jsonl():
 
 
 def test_augment_data_main_loads_and_dispatches_only_petri_net():
-    """augment_data.main reads only petri_net from HDF5 and dispatches slim payloads to workers."""
+    """augment_data.main reads only petri_net from HDF5 and dispatches slim packed payloads to workers."""
     from unittest.mock import patch
+    from spn_datasets.utils.parallel_ipc import _is_packed_samples, _unpack_samples
 
     with tempfile.TemporaryDirectory() as tmpdir:
         input_file = os.path.join(tmpdir, "packed_dataset.hdf5")
@@ -298,6 +305,7 @@ def test_augment_data_main_loads_and_dispatches_only_petri_net():
         create_dummy_packed_hdf5_dataset(input_file, num_samples=3)
         config_data = {
             "number_of_parallel_jobs": 2,
+            "min_parallel_augment_samples": 1,
             "enable_add_edge": True,
             "enable_rate_variations": False,
             "place_upper_bound": 10,
@@ -315,15 +323,23 @@ def test_augment_data_main_loads_and_dispatches_only_petri_net():
             accessed_datasets.append(ds.name)
             return orig_getitem(ds, args)
 
-        def fake_parallel(n_jobs):
-            def runner(tasks):
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
                 results = []
                 for fn, args, kwargs in tasks:
-                    dispatched_samples.append(args[0])
+                    assert _is_packed_samples(args[0])
+                    dispatched_samples.extend(_unpack_samples(args[0]))
                     results.append(fn(*args, **kwargs))
                 return results
-
-            return runner
 
         with (
             patch.object(
@@ -332,7 +348,7 @@ def test_augment_data_main_loads_and_dispatches_only_petri_net():
                 ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
             ),
             patch.object(h5py.Dataset, "__getitem__", tracking_getitem),
-            patch("spn_datasets.utils.augment_data.Parallel", side_effect=fake_parallel),
+            patch("spn_datasets.utils.augment_data.Parallel", side_effect=FakeParallel),
             patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
         ):
             augment_data.main()
@@ -341,3 +357,197 @@ def test_augment_data_main_loads_and_dispatches_only_petri_net():
         assert all(set(sample.keys()) == {"petri_net"} for sample in dispatched_samples)
         assert accessed_datasets
         assert set(accessed_datasets) <= {"/petri_net_ptr", "/petri_net_shapes", "/petri_net_data"}
+
+
+def test_augment_data_main_below_threshold_and_effective_jobs_one_stay_sequential():
+    """augment_data.main does not instantiate Parallel below min_parallel_augment_samples or when effective_n_jobs <= 1."""
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_file = os.path.join(tmpdir, "packed_dataset.hdf5")
+        output_file = os.path.join(tmpdir, "augmented_dataset.hdf5")
+        config_file = os.path.join(tmpdir, "aug_config.toml")
+
+        create_dummy_packed_hdf5_dataset(input_file, num_samples=5)
+
+        # Case 1: n_jobs=4 but len(input_samples)=5 < default min_parallel_augment_samples (200)
+        config_default_thresh = {
+            "number_of_parallel_jobs": 4,
+            "enable_add_edge": True,
+            "enable_rate_variations": False,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 2,
+            "marks_upper_limit": 100,
+        }
+        with open(config_file, "w") as f:
+            toml.dump(config_default_thresh, f)
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
+            ),
+            patch("spn_datasets.utils.augment_data.Parallel") as mock_parallel,
+            patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
+        ):
+            augment_data.main()
+
+        mock_parallel.assert_not_called()
+        with SPNDataReader(output_file) as reader:
+            assert len(reader) > 0
+
+        # Case 2: Above threshold, but effective_n_jobs returns 1
+        config_low_thresh = {**config_default_thresh, "min_parallel_augment_samples": 1}
+        with open(config_file, "w") as f:
+            toml.dump(config_low_thresh, f)
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", input_file, "--output", output_file, "--config", config_file],
+            ),
+            patch("spn_datasets.utils.augment_data.effective_n_jobs", return_value=1),
+            patch("spn_datasets.utils.augment_data.Parallel") as mock_parallel_eff1,
+            patch("spn_datasets.generator.SPN.filter_spn", side_effect=lambda m, *args: ({"petri_net": m}, True)),
+        ):
+            augment_data.main()
+
+        mock_parallel_eff1.assert_not_called()
+
+
+def test_augment_data_main_parallel_chunked_packed_ipc_and_schemas():
+    """augment_data.main dispatches coarse packed chunks with distinct seeds and writes valid HDF5 and JSONL outputs."""
+    from unittest.mock import patch
+    import pytest
+    from spn_datasets.utils.parallel_ipc import _is_packed_samples
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_file = os.path.join(tmpdir, "packed_dataset.hdf5")
+        output_h5 = os.path.join(tmpdir, "augmented_dataset.hdf5")
+        output_jsonl = os.path.join(tmpdir, "augmented_dataset.jsonl")
+        config_file = os.path.join(tmpdir, "aug_config.toml")
+
+        create_dummy_packed_hdf5_dataset(input_file, num_samples=8)
+        config_data = {
+            "number_of_parallel_jobs": 4,
+            "min_parallel_augment_samples": 4,
+            "parallel_batch_size": 3,
+            "random_seed": 2026,
+            "enable_add_edge": True,
+            "enable_rate_variations": False,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 2,
+            "marks_upper_limit": 100,
+        }
+        with open(config_file, "w") as f:
+            toml.dump(config_data, f)
+
+        init_calls = []
+        dispatched_chunk_counts = []
+        dispatched_seeds = []
+
+        class FakeParallel:
+            def __init__(self, n_jobs, backend="loky", return_as="list", **kwargs):
+                init_calls.append((n_jobs, backend, return_as))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def __call__(self, tasks):
+                for fn, args, kwargs in tasks:
+                    packed_in, worker_cfg, seed = args
+                    assert _is_packed_samples(packed_in)
+                    assert worker_cfg["number_of_parallel_jobs"] == 1
+                    dispatched_chunk_counts.append(packed_in["count"])
+                    dispatched_seeds.append(seed)
+                    packed_out = fn(*args, **kwargs)
+                    assert _is_packed_samples(packed_out)
+                    yield packed_out
+
+        def fake_filter(m, *args):
+            return (
+                {
+                    "petri_net": m,
+                    "arr_vlist": np.array([[1, 0, 0], [0, 1, 0]], dtype=np.int32),
+                    "spn_mu": 1.5,
+                },
+                True,
+            )
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", input_file, "--output", output_h5, "--config", config_file],
+            ),
+            patch("spn_datasets.utils.augment_data.Parallel", side_effect=FakeParallel),
+            patch("spn_datasets.generator.SPN.filter_spn", side_effect=fake_filter),
+        ):
+            augment_data.main()
+
+        assert init_calls == [(4, "loky", "generator")]
+        assert dispatched_chunk_counts == [3, 3, 2]
+        assert len(set(dispatched_seeds)) == 3
+
+        with h5py.File(output_h5, "r") as hf:
+            assert "dataset_samples" not in hf
+            assert "petri_net_data" in hf
+            assert "arr_vlist_data" in hf
+            assert "spn_mu" in hf
+            saved_cfg = json.loads(hf.attrs["augmentation_config"])
+            assert saved_cfg["number_of_parallel_jobs"] == 4
+            h5_count = int(hf.attrs["total_samples_written"])
+            assert h5_count > 0
+
+        # JSONL output with real loky execution
+        real_cfg = {
+            "number_of_parallel_jobs": 2,
+            "min_parallel_augment_samples": 2,
+            "parallel_batch_size": 2,
+            "random_seed": 2026,
+            "enable_add_edge": True,
+            "enable_delete_edge": True,
+            "enable_rate_variations": False,
+            "maximum_transformations_per_sample": 2,
+            "place_upper_bound": 10,
+            "marks_lower_limit": 2,
+            "marks_upper_limit": 100,
+        }
+        with open(config_file, "w") as f:
+            toml.dump(real_cfg, f)
+
+        small_input = os.path.join(tmpdir, "small_packed.hdf5")
+        create_dummy_packed_hdf5_dataset(small_input, num_samples=4)
+        with patch.object(
+            sys,
+            "argv",
+            ["augment_data.py", "--input", small_input, "--output", output_jsonl, "--config", config_file],
+        ):
+            augment_data.main()
+
+        with open(output_jsonl, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        assert len(lines) > 1
+        assert json.loads(lines[0])["number_of_parallel_jobs"] == 2
+        first_record = json.loads(lines[1])
+        assert "petri_net" in first_record
+        assert "spn_mu" in first_record
+
+        # Non-positive parallel_batch_size raises ValueError
+        bad_cfg = {**real_cfg, "parallel_batch_size": 0}
+        with open(config_file, "w") as f:
+            toml.dump(bad_cfg, f)
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["augment_data.py", "--input", small_input, "--output", output_h5, "--config", config_file],
+            ),
+            pytest.raises(ValueError, match="parallel_batch_size"),
+        ):
+            augment_data.main()

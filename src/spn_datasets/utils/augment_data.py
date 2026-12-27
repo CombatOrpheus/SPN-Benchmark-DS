@@ -9,13 +9,21 @@ import argparse
 from pathlib import Path
 import json
 import h5py
+import numpy as np
 from tqdm import tqdm
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, effective_n_jobs
 
 from spn_datasets.generator import DataTransformation as DT
 from spn_datasets.utils import DataUtil as DU
 from spn_datasets.utils import FileWriter as FW
 from spn_datasets.utils.HDF5Reader import SPNDataReader
+from spn_datasets.utils.parallel_ipc import (
+    DEFAULT_MIN_PARALLEL_AUGMENT_SAMPLES,
+    _compute_chunk_sizes,
+    _pack_samples,
+    _seed_worker_rng,
+    _unpack_samples,
+)
 
 
 def setup_arg_parser():
@@ -109,6 +117,16 @@ def augment_sample(sample, config):
     return DT.generate_petri_net_variations(sample["petri_net"], config)
 
 
+def _augment_chunk(packed_chunk, config, seed=None):
+    """Augments a packed chunk of SPN samples and packs the outputs for IPC transfer."""
+    _seed_worker_rng(seed)
+    samples = _unpack_samples(packed_chunk)
+    augmented = []
+    for sample in samples:
+        augmented.extend(augment_sample(sample, config))
+    return _pack_samples(augmented)
+
+
 def main():
     """Main function to augment the dataset."""
     parser = setup_arg_parser()
@@ -136,25 +154,46 @@ def main():
     # Augment samples in parallel
     print("Starting data augmentation...")
     parallel_jobs = config.get("number_of_parallel_jobs", 1)
-    if parallel_jobs == 1:
-        # Bolt Optimization: Avoid Joblib overhead for sequential execution
-        augmented_lists = [augment_sample(sample, config) for sample in tqdm(input_samples, desc="Augmenting samples")]
-    else:
-        worker_config = {**config, "number_of_parallel_jobs": 1}
-        augmented_lists = Parallel(n_jobs=parallel_jobs)(
-            delayed(augment_sample)(
-                (
-                    {"petri_net": sample["petri_net"]}
-                    if isinstance(sample, dict) and "petri_net" in sample and len(sample) > 1
-                    else sample
-                ),
-                worker_config,
-            )
-            for sample in tqdm(input_samples, desc="Augmenting samples")
-        )
+    effective_jobs = effective_n_jobs(parallel_jobs)
+    min_parallel_augment_samples = config.get("min_parallel_augment_samples", DEFAULT_MIN_PARALLEL_AUGMENT_SAMPLES)
+    if min_parallel_augment_samples is None:
+        min_parallel_augment_samples = DEFAULT_MIN_PARALLEL_AUGMENT_SAMPLES
+    parallel_batch_size = config.get("parallel_batch_size")
 
-    # Flatten the list of lists
-    all_augmented_samples = [item for sublist in augmented_lists for item in sublist]
+    if effective_jobs <= 1 or len(input_samples) < min_parallel_augment_samples:
+        # Bolt Optimization: Avoid Joblib overhead for sequential execution or workloads below threshold
+        all_augmented_samples = []
+        for sample in tqdm(input_samples, desc="Augmenting samples"):
+            all_augmented_samples.extend(augment_sample(sample, config))
+    else:
+        augmentation_inputs = [
+            (
+                {"petri_net": sample["petri_net"]}
+                if isinstance(sample, dict) and "petri_net" in sample and len(sample) > 1
+                else sample
+            )
+            for sample in input_samples
+        ]
+        chunk_sizes = _compute_chunk_sizes(len(augmentation_inputs), effective_jobs, parallel_batch_size)
+        seed_seq = np.random.SeedSequence(config.get("random_seed"))
+        child_seeds = [int(s.generate_state(1, dtype=np.uint32)[0]) for s in seed_seq.spawn(len(chunk_sizes))]
+        worker_config = {**config, "number_of_parallel_jobs": 1}
+
+        packed_input_chunks = []
+        offset = 0
+        for size in chunk_sizes:
+            packed_input_chunks.append(_pack_samples(augmentation_inputs[offset : offset + size]))
+            offset += size
+
+        all_augmented_samples = []
+        with Parallel(n_jobs=parallel_jobs, backend="loky", return_as="generator") as parallel:
+            packed_outputs = parallel(
+                delayed(_augment_chunk)(packed_chunk, worker_config, seed)
+                for packed_chunk, seed in zip(packed_input_chunks, child_seeds)
+            )
+            for packed in tqdm(packed_outputs, total=len(packed_input_chunks), desc="Augmenting batches"):
+                all_augmented_samples.extend(_unpack_samples(packed))
+
     print(f"Generated {len(all_augmented_samples)} new augmented samples.")
 
     # Save the new dataset
