@@ -19,11 +19,18 @@ def visualize_dataset(dataset_type, dataset_name, num_parallel_jobs=-1):
         num_parallel_jobs (int, optional): The number of parallel jobs to use
             for visualization. Defaults to -1 (using all available cores).
     """
-    data_dir = Path(f"Data/{dataset_type}/{dataset_name}/ori_data/")
-    pictures_dir = Path(f"Pics/{dataset_type}/{dataset_name}/")
+    data_root = Path("Data")
+    pics_root = Path("Pics")
 
-    train_pics_dir = pictures_dir / "train_pics"
-    test_pics_dir = pictures_dir / "test_pics"
+    data_type_dir = DU.resolve_contained_path(data_root, dataset_type, allow_subdirectories=False)
+    data_dataset_dir = DU.resolve_contained_path(data_type_dir, dataset_name, allow_subdirectories=False)
+    data_dir = DU.resolve_contained_path(data_dataset_dir, "ori_data", allow_subdirectories=False)
+
+    pics_type_dir = DU.resolve_contained_path(pics_root, dataset_type, allow_subdirectories=False)
+    pictures_dir = DU.resolve_contained_path(pics_type_dir, dataset_name, allow_subdirectories=False)
+
+    train_pics_dir = DU.resolve_contained_path(pictures_dir, "train_pics", allow_subdirectories=False)
+    test_pics_dir = DU.resolve_contained_path(pictures_dir, "test_pics", allow_subdirectories=False)
 
     DU.create_directory(pictures_dir)
     DU.create_directory(train_pics_dir)

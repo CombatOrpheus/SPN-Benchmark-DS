@@ -134,7 +134,14 @@ def get_spn_generate_config(defaults, common_data_folder, generation_mode):
         config["output_format"] = "jsonl"
         print("  Output file is set to 'spn_dataset.jsonl' for grid processing.")
     else:
-        config["output_file"] = get_user_input("Output filename", "spn_dataset.jsonl", str, "Name of the output file.")
+        while True:
+            output_file = get_user_input("Output filename", "spn_dataset.jsonl", str, "Name of the output file.")
+            try:
+                DU.resolve_contained_path(Path(config["output_data_location"]), output_file, allow_subdirectories=False)
+                config["output_file"] = output_file
+                break
+            except ValueError as e:
+                print(f"Invalid filename: {e} Please enter a plain filename without path separators or '..'.")
         config["output_format"] = get_user_input("Output format", "jsonl", str, "File format for the output data.")
 
     if generation_mode == "random":
@@ -372,6 +379,12 @@ def configure_grid_scenario(spn_defaults, grid_defaults, common_data_folder, gen
             str,
             "Name of the final grid dataset file.",
         )
+        try:
+            DU.resolve_contained_path(Path(common_data_folder) / "grid", output_file, allow_subdirectories=False)
+        except ValueError as e:
+            print(f"Invalid filename: {e} Please enter a plain filename without path separators or '..'.")
+            continue
+
         # Extract format from extension
         output_file_path = Path(output_file)
         output_format = output_file_path.suffix.lstrip(".")
