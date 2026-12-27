@@ -9,7 +9,6 @@ from joblib import Parallel, delayed
 from spn_datasets.generator import SPN
 
 DEFAULT_MIN_PARALLEL_CANDIDATES = 200
-_DEFAULT_RATE_TASK = SPN.generate_stochastic_net_task_with_rates
 _DEFAULT_COMPUTE_QUAL = SPN.compute_qualitative_properties
 
 
@@ -100,46 +99,28 @@ def _generate_candidate_matrices(base_petri_matrix, config, max_candidates=None)
 
 def _generate_rate_variations(base_variation, num_variations):
     """Generates variations of firing rates for a given Petri net structure."""
-    rate_variations = []
+    if num_variations <= 0:
+        return []
     p_net = base_variation["petri_net"]
     num_trans = (p_net.shape[1] - 1) // 2
-    if num_trans == 0 or num_variations <= 0:
+    if num_trans == 0:
         return []
 
-    use_trusted = SPN.generate_stochastic_net_task_with_rates is _DEFAULT_RATE_TASK
-    if use_trusted:
-        vertices_raw = np.asarray(base_variation["arr_vlist"])
-        if vertices_raw.size == 0:
-            return []
-        vertices_arr, edges_arr, arc_transitions_arr, max_token = SPN._validate_graph_for_rate_sweep(
-            vertices_raw,
-            base_variation["arr_edge"],
-            base_variation["arr_tranidx"],
-            num_trans,
-        )
-    else:
-        vertices_raw = np.asarray(base_variation["arr_vlist"])
-        edges_raw = np.asarray(base_variation["arr_edge"])
-        arc_transitions_raw = np.asarray(base_variation["arr_tranidx"])
+    vertices_raw = np.asarray(base_variation["arr_vlist"])
+    if vertices_raw.size == 0:
+        return []
 
+    prepared = SPN.prepare_stochastic_net(
+        vertices_raw,
+        base_variation["arr_edge"],
+        base_variation["arr_tranidx"],
+        num_transitions=num_trans,
+    )
+
+    rate_variations = []
     for _ in range(num_variations):
         new_rates = np.random.randint(1, 11, size=num_trans).astype(float)
-        if use_trusted:
-            rates_arr = SPN._validate_transition_rates(new_rates, len(edges_arr), num_trans)
-            s_probs, m_dens, avg_marks, success = SPN._run_sgn_task_validated(
-                vertices_arr,
-                edges_arr,
-                arc_transitions_arr,
-                rates_arr,
-                max_token=max_token,
-            )
-        else:
-            s_probs, m_dens, avg_marks, success = SPN.generate_stochastic_net_task_with_rates(
-                vertices_raw,
-                edges_raw,
-                arc_transitions_raw,
-                new_rates,
-            )
+        s_probs, m_dens, avg_marks, success = prepared.solve_with_rates(new_rates)
 
         if success:
             new_result = {
@@ -287,11 +268,22 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
 
     num_transitions = (petri_net_matrix.shape[1] - 1) // 2
 
-    use_trusted_solver = SPN.generate_stochastic_net_task_with_rates is _DEFAULT_RATE_TASK
-    if use_trusted_solver:
-        vertices_int32, edges_int32, arc_transitions_int32, max_token = SPN._validate_graph_for_rate_sweep(
-            vertices, edges, arc_transitions, num_transitions
-        )
+    if max_attempts is None:
+        max_attempts = num_lambda_variations * 10
+    if max_attempts <= 0:
+        return []
+
+    prepared = SPN.prepare_stochastic_net(
+        vertices,
+        edges,
+        arc_transitions,
+        num_transitions=num_transitions,
+    )
+
+    if isinstance(prepared, SPN.PreparedSPN):
+        vertices_int32 = prepared._vertices
+        edges_int32 = prepared._edges
+        arc_transitions_int32 = prepared._arc_transitions
     else:
         vertices_int32 = np.asarray(vertices, dtype=np.int32)
         edges_int32 = np.asarray(edges, dtype=np.int32) if edges.size > 0 else np.empty((0, 2), dtype=np.int32)
@@ -299,35 +291,17 @@ def generate_lambda_variations(petri_dict, num_lambda_variations, max_attempts=N
             np.asarray(arc_transitions, dtype=np.int32) if arc_transitions.size > 0 else np.empty((0,), dtype=np.int32)
         )
 
-    if use_trusted_solver and SPN.compute_qualitative_properties is _DEFAULT_COMPUTE_QUAL:
+    if isinstance(prepared, SPN.PreparedSPN) and SPN.compute_qualitative_properties is _DEFAULT_COMPUTE_QUAL:
         qual_props = SPN._compute_qualitative_properties_validated(vertices_int32, edges_int32)
     else:
         qual_props = SPN.compute_qualitative_properties(vertices_int32, edges_int32)
-
-    if max_attempts is None:
-        max_attempts = num_lambda_variations * 10
 
     lambda_variations = []
     attempts = 0
     while len(lambda_variations) < num_lambda_variations and attempts < max_attempts:
         attempts += 1
         lambda_values = np.random.randint(1, 11, size=num_transitions)
-        if use_trusted_solver:
-            rates_arr = SPN._validate_transition_rates(lambda_values, len(edges_int32), num_transitions)
-            probs, density, markings, success = SPN._run_sgn_task_validated(
-                vertices_int32,
-                edges_int32,
-                arc_transitions_int32,
-                rates_arr,
-                max_token=max_token,
-            )
-        else:
-            probs, density, markings, success = SPN.generate_stochastic_net_task_with_rates(
-                vertices_int32,
-                edges_int32,
-                arc_transitions_int32,
-                lambda_values,
-            )
+        probs, density, markings, success = prepared.solve_with_rates(lambda_values)
         if success:
             result = {
                 "petri_net": petri_net_matrix,

@@ -1355,3 +1355,285 @@ class TestSPNInputValidation:
         assert success is True
         assert probs is not None and density is not None and avg is not None
         assert spy_validate.call_count == 1
+
+
+def _build_ring_reachability_graph(num_places: int, total_tokens: int):
+    """Builds a connected, bounded ring SPN reachability graph for dense/sparse sweep tests."""
+    from spn_datasets.generator import ArrivableGraph as ArrGra
+
+    num_transitions = num_places
+    petri_net = np.zeros((num_places, 2 * num_transitions + 1), dtype=np.int32)
+    for i in range(num_places):
+        petri_net[i, i] = 1
+        petri_net[(i + 1) % num_places, num_transitions + i] = 1
+    petri_net[0, -1] = total_tokens
+
+    vertices, edges, arc_transitions, n_trans, is_bounded = ArrGra.generate_reachability_graph(
+        petri_net,
+        total_tokens,
+        2000,
+        return_unbounded_graph=False,
+        min_markings=2,
+    )
+    assert is_bounded is True
+    return vertices, edges, arc_transitions, n_trans
+
+
+class TestPreparedSPN:
+    """Tests for PreparedSPN and prepare_stochastic_net."""
+
+    def test_prepare_stochastic_net_validation_parity(self):
+        """prepare_stochastic_net raises ValueError on invalid vertices, edges, arc_transitions, and token counts."""
+        from spn_datasets.generator import SPN
+
+        valid_v = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        valid_e = np.array([[0, 1], [1, 0]], dtype=np.int32)
+        valid_t = np.array([0, 1], dtype=np.int32)
+
+        # Invalid vertices
+        with pytest.raises(ValueError, match="vertices"):
+            SPN.prepare_stochastic_net(np.empty((0, 2), dtype=np.int32), np.empty((0, 2), dtype=np.int32), [])
+        with pytest.raises(ValueError, match="vertices"):
+            SPN.prepare_stochastic_net(np.array([1, 0], dtype=np.int32), valid_e, valid_t)
+        with pytest.raises(ValueError, match="vertices"):
+            SPN.prepare_stochastic_net(np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64), valid_e, valid_t)
+        with pytest.raises(ValueError, match="negative"):
+            SPN.prepare_stochastic_net(np.array([[1, -1], [0, 1]], dtype=np.int32), valid_e, valid_t)
+        with pytest.raises(ValueError, match="max token"):
+            SPN.prepare_stochastic_net(
+                np.array([[0, SPN._MAX_TOKEN_LIMIT + 1], [0, 0]], dtype=np.int32), valid_e, valid_t
+            )
+
+        # Invalid edges
+        with pytest.raises(ValueError, match="edges"):
+            SPN.prepare_stochastic_net(valid_v, np.array([[0, 2]], dtype=np.int32), np.array([0], dtype=np.int32))
+        with pytest.raises(ValueError, match="edges"):
+            SPN.prepare_stochastic_net(valid_v, np.array([[-1, 1]], dtype=np.int32), np.array([0], dtype=np.int32))
+        with pytest.raises(ValueError, match="edges"):
+            SPN.prepare_stochastic_net(valid_v, np.array([[0.0, 1.0]], dtype=np.float64), np.array([0], dtype=np.int32))
+        with pytest.raises(ValueError, match="edges"):
+            SPN.prepare_stochastic_net(valid_v, np.array([[0, 1, 0]], dtype=np.int32), np.array([0], dtype=np.int32))
+
+        # Invalid arc_transitions & num_transitions
+        with pytest.raises(ValueError, match="arc_transitions"):
+            SPN.prepare_stochastic_net(valid_v, valid_e, np.array([0], dtype=np.int32))
+        with pytest.raises(ValueError, match="arc_transitions"):
+            SPN.prepare_stochastic_net(valid_v, valid_e, np.array([-1, 0], dtype=np.int32))
+        with pytest.raises(ValueError, match="arc_transitions"):
+            SPN.prepare_stochastic_net(valid_v, valid_e, np.array([0.0, 1.0], dtype=np.float64))
+        with pytest.raises(ValueError, match="arc_transitions"):
+            SPN.prepare_stochastic_net(valid_v, valid_e, valid_t, num_transitions=1)
+        with pytest.raises(ValueError, match="num_transitions"):
+            SPN.prepare_stochastic_net(valid_v, valid_e, valid_t, num_transitions=-1)
+
+    @pytest.mark.parametrize("n", [20, 150])
+    def test_solve_with_rates_validates_rate_vector_only(self, n):
+        """solve_with_rates validates 1D shape, length covering max_arc_transition, and finite values."""
+        from spn_datasets.generator import SPN
+
+        vertices = np.arange(n, dtype=np.int32).reshape(-1, 1)
+        idx = np.arange(n, dtype=np.int32)
+        edges = np.column_stack((idx, (idx + 1) % n))
+        arc_transitions = (idx % 3).astype(np.int32)
+
+        prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=3)
+
+        with pytest.raises(ValueError, match="lambda_values"):
+            prepared.solve_with_rates(np.ones((1, 3), dtype=np.float64))
+        with pytest.raises(ValueError, match="arc_transitions"):
+            prepared.solve_with_rates(np.array([1.0, 2.0], dtype=np.float64))
+        with pytest.raises(ValueError, match="arc_transitions"):
+            prepared.solve_with_rates(np.array([], dtype=np.float64))
+
+        for bad_rate in (np.nan, np.inf, -np.inf):
+            probs, dens, avg, ok = prepared.solve_with_rates(np.array([1.0, bad_rate, 2.0], dtype=np.float64))
+            assert ok is False
+            assert probs is None and dens is None and avg is None
+
+    @pytest.mark.parametrize(
+        "num_places,total_tokens,expected_n",
+        [
+            (4, 3, 20),  # dense
+            (5, 3, 35),  # dense
+            (5, 5, 126),  # dense (at boundary <= 128)
+            (5, 6, 210),  # sparse
+            (6, 6, 462),  # sparse
+            (6, 7, 792),  # sparse
+        ],
+    )
+    def test_exact_equivalence_dense_and_sparse_ring_spns(self, num_places, total_tokens, expected_n):
+        """PreparedSPN.solve_with_rates matches generate_stochastic_net_task_with_rates with 0.00e+00 max diff."""
+        from spn_datasets.generator import SPN
+
+        vertices, edges, arc_transitions, num_transitions = _build_ring_reachability_graph(num_places, total_tokens)
+        assert len(vertices) == expected_n
+
+        prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=num_transitions)
+        assert prepared.is_sparse == (expected_n > SPN._DENSE_STATE_LIMIT)
+
+        rng = np.random.default_rng(1000 + expected_n)
+        for _ in range(5):
+            rates = rng.integers(1, 11, size=num_transitions).astype(np.float64)
+            ref_p, ref_d, ref_m, ref_ok = SPN.generate_stochastic_net_task_with_rates(
+                vertices, edges, arc_transitions, rates
+            )
+            p, d, m, ok = prepared.solve_with_rates(rates)
+            assert ok == ref_ok
+            assert ok is True
+            assert np.max(np.abs(p - ref_p)) == 0.0
+            assert np.max(np.abs(d - ref_d)) == 0.0
+            assert np.max(np.abs(m - ref_m)) == 0.0
+
+    @pytest.mark.parametrize("n", [20, 160])
+    def test_edge_cases_zero_rate_self_loops_duplicates_and_absorbing(self, n):
+        """Zero rates, self-loops, duplicate edges, and absorbing states match baseline with 0.0 max diff."""
+        from spn_datasets.generator import SPN
+
+        vertices = np.column_stack((np.arange(n, dtype=np.int32) % 5 * 2, np.arange(n, dtype=np.int32) % 3))
+        idx = np.arange(n, dtype=np.int32)
+        edges = np.vstack(
+            (
+                np.column_stack((idx, (idx + 1) % n)),
+                np.column_stack((idx, (idx + 1) % n)),  # duplicate edges
+                np.column_stack(((idx + 1) % n, idx)),
+                np.column_stack((idx, idx)),  # self-loops
+            )
+        )
+        arc_transitions = np.concatenate(
+            (
+                np.zeros(n, dtype=np.int32),
+                np.ones(n, dtype=np.int32),
+                np.full(n, 2, dtype=np.int32),
+                np.full(n, 3, dtype=np.int32),
+            )
+        )
+        arc_transitions[n - 1] = 4  # transition exiting final state on first ring
+        arc_transitions[2 * n - 1] = 4  # transition exiting final state on duplicate ring
+        arc_transitions[3 * n - 2] = 4  # transition exiting final state on backward ring
+
+        prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=5)
+
+        rate_vectors = [
+            np.array([1.5, 2.5, 3.0, 5.0, 2.0], dtype=np.float64),  # all positive
+            np.array([1.5, 0.0, 3.0, 5.0, 2.0], dtype=np.float64),  # zero rate on duplicate ring
+            np.array([1.5, 2.5, 3.0, 5.0, 0.0], dtype=np.float64),  # zero rate making final state absorbing
+        ]
+        for rates in rate_vectors:
+            ref_p, ref_d, ref_m, ref_ok = SPN.generate_stochastic_net_task_with_rates(
+                vertices, edges, arc_transitions, rates
+            )
+            p, d, m, ok = prepared.solve_with_rates(rates)
+            assert ok == ref_ok
+            assert ok is True
+            assert np.max(np.abs(p - ref_p)) == 0.0
+            assert np.max(np.abs(d - ref_d)) == 0.0
+            assert np.max(np.abs(m - ref_m)) == 0.0
+
+        # Structurally absorbing final state (chain 0 -> 1 -> ... -> n-1 with self-loop on n-1)
+        src = np.arange(n - 1, dtype=np.int32)
+        chain_edges = np.vstack((np.column_stack((src, src + 1)), np.array([[n - 1, n - 1]], dtype=np.int32)))
+        chain_trans = np.zeros(len(chain_edges), dtype=np.int32)
+        prepared_abs = SPN.prepare_stochastic_net(vertices, chain_edges, chain_trans, num_transitions=1)
+        rates_abs = np.array([2.5], dtype=np.float64)
+        ref_p, ref_d, ref_m, ref_ok = SPN.generate_stochastic_net_task_with_rates(
+            vertices, chain_edges, chain_trans, rates_abs
+        )
+        p, d, m, ok = prepared_abs.solve_with_rates(rates_abs)
+        assert ok == ref_ok is True
+        assert np.max(np.abs(p - ref_p)) == 0.0
+        assert np.max(np.abs(d - ref_d)) == 0.0
+        assert np.max(np.abs(m - ref_m)) == 0.0
+
+    @pytest.mark.parametrize("num_places,total_tokens,is_sparse", [(4, 3, False), (5, 6, True)])
+    def test_invariant_builders_run_once_across_rate_sweep(self, num_places, total_tokens, is_sparse):
+        """Regression test: validation, CSR pattern construction, and token-map construction run once per sweep."""
+        from unittest.mock import patch
+        from spn_datasets.generator import SPN
+
+        vertices, edges, arc_transitions, num_transitions = _build_ring_reachability_graph(num_places, total_tokens)
+        rng = np.random.default_rng(77)
+        rate_draws = [rng.integers(1, 11, size=num_transitions).astype(np.float64) for _ in range(10)]
+
+        with (
+            patch(
+                "spn_datasets.generator.SPN._validate_state_equation_inputs",
+                wraps=SPN._validate_state_equation_inputs,
+            ) as spy_validate,
+            patch(
+                "spn_datasets.generator.SPN._build_token_index_map_numba",
+                wraps=SPN._build_token_index_map_numba,
+            ) as spy_token_map,
+            patch(
+                "spn_datasets.generator.SPN._build_aligned_csr_pattern_numba",
+                wraps=SPN._build_aligned_csr_pattern_numba,
+            ) as spy_csr_pattern,
+            patch(
+                "spn_datasets.generator.SPN._build_aligned_csr_numba",
+                wraps=SPN._build_aligned_csr_numba,
+            ) as spy_csr_fallback,
+        ):
+            prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=num_transitions)
+            for rates in rate_draws:
+                _, _, _, ok = prepared.solve_with_rates(rates)
+                assert ok is True
+
+        assert spy_validate.call_count == 1
+        assert spy_token_map.call_count == 1
+        assert spy_csr_pattern.call_count == (1 if is_sparse else 0)
+        assert spy_csr_fallback.call_count == 0
+
+    @pytest.mark.parametrize("num_places,total_tokens", [(4, 3), (5, 6)])
+    def test_concurrent_joblib_threads_shared_prepared_spn(self, num_places, total_tokens):
+        """Concurrent joblib threading on a shared PreparedSPN produces deterministic, non-aliased outputs."""
+        from joblib import Parallel, delayed
+        from spn_datasets.generator import SPN
+
+        vertices, edges, arc_transitions, num_transitions = _build_ring_reachability_graph(num_places, total_tokens)
+        prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=num_transitions)
+
+        rng = np.random.default_rng(2026)
+        rate_vectors = [rng.integers(1, 11, size=num_transitions).astype(np.float64) for _ in range(24)]
+
+        expected = [prepared.solve_with_rates(r) for r in rate_vectors]
+        concurrent = Parallel(n_jobs=4, backend="threading")(
+            delayed(prepared.solve_with_rates)(r) for r in rate_vectors
+        )
+
+        # Verify exact match and no memory aliasing between outputs
+        for i, ((p, d, m, ok), (ep, ed, em, eok)) in enumerate(zip(concurrent, expected)):
+            assert ok == eok is True
+            assert np.max(np.abs(p - ep)) == 0.0
+            assert np.max(np.abs(d - ed)) == 0.0
+            assert np.max(np.abs(m - em)) == 0.0
+            if i > 0:
+                prev_p, prev_d, prev_m, _ = concurrent[i - 1]
+                assert not np.shares_memory(p, prev_p)
+                assert not np.shares_memory(d, prev_d)
+                assert not np.shares_memory(m, prev_m)
+
+    def test_prepared_spn_isolated_from_caller_input_mutations(self):
+        """Mutating caller arrays after prepare_stochastic_net does not corrupt PreparedSPN state."""
+        from spn_datasets.generator import SPN
+
+        vertices = np.array([[1, 0], [0, 1]], dtype=np.int32)
+        edges = np.array([[0, 1], [1, 0]], dtype=np.int32)
+        arc_transitions = np.array([0, 1], dtype=np.int32)
+        rates = np.array([2.0, 6.0], dtype=np.float64)
+
+        prepared = SPN.prepare_stochastic_net(vertices, edges, arc_transitions, num_transitions=2)
+        p1, d1, m1, ok1 = prepared.solve_with_rates(rates)
+        assert ok1 is True
+
+        # Mutate caller's original arrays in place
+        vertices[:] = 99
+        edges[:] = 0
+        arc_transitions[:] = 0
+
+        p2, d2, m2, ok2 = prepared.solve_with_rates(rates)
+        assert ok2 is True
+        assert np.array_equal(p1, p2)
+        assert np.array_equal(d1, d2)
+        assert np.array_equal(m1, m2)
+        assert not np.shares_memory(p1, p2)
+        assert not np.shares_memory(d1, d2)
+        assert not np.shares_memory(m1, m2)
